@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import wave
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -11,6 +12,30 @@ from voice_input.config import Config
 from voice_input.logger import SessionLogger
 from voice_input.output import inject_text
 from voice_input.recorder import BatchJob
+
+
+def load_wav_for_whisper(wav_path: Path, expected_rate: int = 16000):
+    """Load mono 16-bit PCM WAV directly as float32 numpy array.
+
+    Bypasses PyAV's av.open(..., metadata_errors=...) call in faster-whisper 1.2.1,
+    which breaks with PyAV 19+. Falls back to passing the path string if the WAV
+    header does not match the expected 16 kHz mono s16 PCM format.
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            if (
+                wf.getnchannels() != 1
+                or wf.getsampwidth() != 2
+                or wf.getframerate() != expected_rate
+            ):
+                return str(wav_path)
+            raw_pcm = wf.readframes(wf.getnframes())
+    except (OSError, wave.Error):
+        return str(wav_path)
+
+    import numpy as np
+
+    return np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 class TranscriptionEngine(Protocol):
@@ -42,8 +67,9 @@ class WhisperEngine:
         if self._model is None:
             self.load()
         assert self._model is not None
+        audio_input = load_wav_for_whisper(wav_path, expected_rate=self.config.sample_rate)
         segments, _ = self._model.transcribe(
-            str(wav_path),
+            audio_input,
             language=self.config.language,
             beam_size=self.config.beam_size,
             vad_filter=self.config.vad_filter,
@@ -119,6 +145,12 @@ class TranscriptionWorker:
         except Exception as exc:
             self.failed_count += 1
             self.preserved_count += 1
+            self.logger.append_failure(
+                batch_id=job.batch_id,
+                wav_path=job.wav_path,
+                duration_s=job.duration_s,
+                error=str(exc),
+            )
             self.logger.emit(
                 f"[Batch #{job.batch_id}]: Transcription Failed: {exc} "
                 f"(WAV preserved: {job.wav_path})"

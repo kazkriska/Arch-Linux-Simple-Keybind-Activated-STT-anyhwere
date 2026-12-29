@@ -119,6 +119,53 @@ class SessionLogger:
 
         return True
 
+    def append_failure(
+        self,
+        batch_id: int,
+        wav_path: Path,
+        duration_s: float,
+        error: str,
+    ) -> bool:
+        """Append a failed transcription record to session.jsonl and history.log."""
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        record = {
+            "session_id": self.session_id,
+            "batch_id": batch_id,
+            "timestamp": timestamp,
+            "wav_name": Path(wav_path).name,
+            "duration_s": round(float(duration_s), 2),
+            "error": error,
+            "status": "failed",
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        history_line = (
+            f"[{timestamp}] [{self.session_id}] "
+            f"[Batch #{batch_id}] ({record['duration_s']:.1f}s) [FAILED]: "
+            f"{error} (WAV preserved: {wav_path})\n"
+        )
+
+        ok = True
+        with self._lock:
+            try:
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.jsonl_path, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError:
+                ok = False
+
+            try:
+                self.history_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.history_log_path, "a", encoding="utf-8") as hf:
+                    hf.write(history_line)
+                    hf.flush()
+                    os.fsync(hf.fileno())
+            except OSError:
+                ok = False
+
+        return ok
+
     def _verify_last_record(self, expected: dict) -> bool:
         """Re-read session.jsonl tail and confirm the expected record persisted cleanly."""
         try:

@@ -80,6 +80,12 @@ def recover_orphaned_batches(
         try:
             text = engine.transcribe(wav_path).strip()
         except Exception as exc:
+            slogger.append_failure(
+                batch_id=batch_id,
+                wav_path=wav_path,
+                duration_s=duration_s,
+                error=str(exc),
+            )
             _emit(
                 f"[Recover {session_id} / Batch #{batch_id}]: Failed: {exc} "
                 f"(WAV preserved: {wav_path})"

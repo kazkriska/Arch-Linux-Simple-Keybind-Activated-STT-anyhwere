@@ -124,3 +124,18 @@ def test_pipeline_preserves_wav_on_transcription_error(tmp_path: Path) -> None:
     assert remaining_wavs == ["batch_002.wav"]
     mock_clip.assert_called_once_with("chunk 1 chunk 3")
     assert "Transcription Failed" in out.getvalue()
+
+    jsonl_records = [
+        json.loads(ln)
+        for ln in (result.session_dir / "session.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [(r["batch_id"], r["status"]) for r in jsonl_records] == [
+        (1, "processed"),
+        (2, "failed"),
+        (3, "processed"),
+    ]
+    assert jsonl_records[1]["error"] == "simulated whisper crash"
+    history_text = config.history_log_path.read_text(encoding="utf-8")
+    assert "[FAILED]: simulated whisper crash" in history_text
