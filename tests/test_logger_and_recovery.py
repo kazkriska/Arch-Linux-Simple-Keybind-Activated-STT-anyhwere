@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+import io
+import json
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from voice_input.config import Config
+from voice_input.logger import SessionLogger
+from voice_input.recovery import find_orphaned_batches, recover_orphaned_batches
+
+
+def _write_dummy_wav(path: Path, seconds: float = 0.2, rate: int = 16000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x01\x00" * int(seconds * rate))
+
+
+def test_append_and_verify_writes_jsonl_and_history(tmp_path: Path) -> None:
+    session_dir = tmp_path / "sessions" / "20261229-120000"
+    history = tmp_path / "history.log"
+    wav_path = session_dir / "batch_001.wav"
+    _write_dummy_wav(wav_path)
+
+    logger = SessionLogger("20261229-120000", session_dir, history, stream=io.StringIO())
+    assert logger.append_and_verify(1, wav_path, 0.2, "hello world") is True
+
+    lines = logger.jsonl_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["batch_id"] == 1
+    assert record["text"] == "hello world"
+    assert record["status"] == "processed"
+    assert "hello world" in history.read_text(encoding="utf-8")
+
+
+def test_append_and_verify_returns_false_when_verify_fails(tmp_path: Path) -> None:
+    session_dir = tmp_path / "sessions" / "s_bad"
+    history = tmp_path / "history.log"
+    wav_path = session_dir / "batch_001.wav"
+    _write_dummy_wav(wav_path)
+
+    logger = SessionLogger("s_bad", session_dir, history, stream=io.StringIO())
+    with patch.object(logger, "_verify_last_record", return_value=False):
+        assert logger.append_and_verify(1, wav_path, 0.2, "do not delete") is False
+
+
+def test_recovery_transcribes_verified_and_keeps_failed(tmp_path: Path) -> None:
+    config = Config(state_dir=tmp_path)
+    wav1 = config.sessions_dir / "sess_a" / "batch_001.wav"
+    wav2 = config.sessions_dir / "sess_a" / "batch_002.wav"
+    _write_dummy_wav(wav1)
+    _write_dummy_wav(wav2)
+
+    assert find_orphaned_batches(config.sessions_dir) == [wav1, wav2]
+
+    class StubEngine:
+        def load(self) -> None:
+            pass
+
+        def transcribe(self, wav_path: Path) -> str:
+            if wav_path.name == "batch_002.wav":
+                raise RuntimeError("boom")
+            return "recovered text"
+
+    out = io.StringIO()
+    printer = SessionLogger("recover", tmp_path / "tmp_log", config.history_log_path, stream=out)
+
+    with patch("voice_input.recovery.copy_to_clipboard", return_value=(True, "ok")) as mock_clip:
+        texts = recover_orphaned_batches(config, StubEngine(), printer=printer)
+
+    assert texts == ["recovered text"]
+    assert not wav1.exists()  # Verified and deleted
+    assert wav2.exists()  # Failed, preserved on disk
+    mock_clip.assert_called_once_with("recovered text")

@@ -1,5 +1,1 @@
-sudo pacman -S --needed socat
-
-sudo pacman -S --needed wtype alsa-utils python python-pip
-
-sudo pacman -S --needed pipewire wtype python
+sudo pacman -S --needed pipewire wtype wl-clipboard dunst socat python python-pip
