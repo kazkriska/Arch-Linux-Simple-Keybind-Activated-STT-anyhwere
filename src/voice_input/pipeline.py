@@ -29,6 +29,8 @@ class TurnResult:
     batches_failed: int
     batches_preserved: int
     copied_to_clipboard: bool
+    batches_skipped: int = 0
+    transcribe_s: float = 0.0
 
 
 def _make_session_id() -> str:
@@ -103,6 +105,7 @@ class VoiceInputPipeline:
             logger=logger,
             stop_event=self.stop_event,
             is_worker_busy=worker.is_busy,
+            on_enqueue=worker.mark_enqueued,
             pcm_stream=self._pcm_stream,
             on_event=self._on_event,
         )
@@ -132,9 +135,11 @@ class VoiceInputPipeline:
             pass
 
         clip_note = " — copied to clipboard" if copied else ""
+        skip_note = f" ({worker.skipped_count} silent)" if worker.skipped_count > 0 else ""
         logger.emit(
-            f"Turn complete: {worker.processed_count} batch(es), "
-            f"{word_count} words, {chunker.total_duration_s:.1f}s{clip_note}"
+            f"Turn complete: {worker.processed_count} batch(es){skip_note}, "
+            f"{word_count} words, rec {chunker.total_duration_s:.1f}s, "
+            f"stt {worker.total_transcribe_s:.1f}s{clip_note}"
         )
         if worker.preserved_count:
             logger.emit(
@@ -151,4 +156,6 @@ class VoiceInputPipeline:
             batches_failed=worker.failed_count,
             batches_preserved=worker.preserved_count,
             copied_to_clipboard=copied,
+            batches_skipped=worker.skipped_count,
+            transcribe_s=worker.total_transcribe_s,
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Callable, Protocol
@@ -38,11 +39,21 @@ def load_wav_for_whisper(wav_path: Path, expected_rate: int = 16000):
     return np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def build_initial_prompt(texts: list[str], max_words: int) -> str | None:
+    """Return the last max_words tokens from prior chunk transcripts for continuity."""
+    if max_words <= 0 or not texts:
+        return None
+    words = " ".join(texts).split()
+    if not words:
+        return None
+    return " ".join(words[-max_words:])
+
+
 class TranscriptionEngine(Protocol):
     """Protocol for STT engines (real WhisperEngine or test doubles)."""
 
     def load(self) -> None: ...
-    def transcribe(self, wav_path: Path) -> str: ...
+    def transcribe(self, wav_path: Path, initial_prompt: str | None = None) -> str: ...
 
 
 class WhisperEngine:
@@ -63,16 +74,21 @@ class WhisperEngine:
             compute_type=self.config.compute_type,
         )
 
-    def transcribe(self, wav_path: Path) -> str:
+    def transcribe(self, wav_path: Path, initial_prompt: str | None = None) -> str:
         if self._model is None:
             self.load()
         assert self._model is not None
         audio_input = load_wav_for_whisper(wav_path, expected_rate=self.config.sample_rate)
+        # Only disable internal conditioning when an explicit cross-chunk prompt is supplied.
+        cond_prev = False if initial_prompt else self.config.condition_on_previous_text
         segments, _ = self._model.transcribe(
             audio_input,
             language=self.config.language,
             beam_size=self.config.beam_size,
+            temperature=self.config.temperature,
             vad_filter=self.config.vad_filter,
+            initial_prompt=initial_prompt,
+            condition_on_previous_text=cond_prev,
         )
         return " ".join(
             segment.text.strip()
@@ -101,21 +117,24 @@ class TranscriptionWorker:
         self._on_event = on_event
 
         self._busy_lock = threading.Lock()
-        self._busy = False
+        self._pending = 0
 
         self.texts: list[str] = []
         self.processed_count = 0
+        self.skipped_count = 0
         self.failed_count = 0
         self.preserved_count = 0
-        self.focus_lost_warned = False
+        self.total_transcribe_s = 0.0
+        self.focus_lost = False
+
+    def mark_enqueued(self) -> None:
+        """Atomically record a newly queued batch before placing it on batch_queue."""
+        with self._busy_lock:
+            self._pending += 1
 
     def is_busy(self) -> bool:
         with self._busy_lock:
-            return self._busy
-
-    def _set_busy(self, value: bool) -> None:
-        with self._busy_lock:
-            self._busy = value
+            return self._pending > 0
 
     def _emit_event(self, event: str, payload: dict) -> None:
         if self._on_event is not None:
@@ -129,19 +148,55 @@ class TranscriptionWorker:
                 self.batch_queue.task_done()
                 break
 
-            self._set_busy(True)
             try:
                 self._process_job(job)
             finally:
-                self._set_busy(False)
+                with self._busy_lock:
+                    self._pending = max(0, self._pending - 1)
                 self.batch_queue.task_done()
 
     def _process_job(self, job: BatchJob) -> None:
+        if self.config.silence_skip and not job.has_speech:
+            verified = self.logger.append_skipped_silence(
+                batch_id=job.batch_id,
+                wav_path=job.wav_path,
+                duration_s=job.duration_s,
+                peak_rms=job.peak_rms,
+            )
+            if verified:
+                try:
+                    job.wav_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.logger.emit(
+                        f"[Batch #{job.batch_id}]: Warning — could not delete silent WAV: {exc}"
+                    )
+                self.skipped_count += 1
+                self.logger.emit(
+                    f"[Batch #{job.batch_id}]: Skipped (silence, rec {job.duration_s:.1f}s)"
+                )
+            else:
+                self.preserved_count += 1
+                self.logger.emit(
+                    f"[Batch #{job.batch_id}]: Silence log verification failed — "
+                    f"WAV preserved: {job.wav_path}"
+                )
+            self._emit_event(
+                "batch_skipped",
+                {
+                    "batch_id": job.batch_id,
+                    "duration_s": job.duration_s,
+                    "peak_rms": job.peak_rms,
+                },
+            )
+            return
+
         self.logger.emit(f"[Batch #{job.batch_id}]: Transcribing")
         self._emit_event("batch_transcribing", {"batch_id": job.batch_id})
 
+        prompt = build_initial_prompt(self.texts, self.config.prompt_context_words)
+        t0 = time.monotonic()
         try:
-            text = self.engine.transcribe(job.wav_path).strip()
+            text = self.engine.transcribe(job.wav_path, initial_prompt=prompt).strip()
         except Exception as exc:
             self.failed_count += 1
             self.preserved_count += 1
@@ -158,12 +213,19 @@ class TranscriptionWorker:
             self._emit_event("batch_failed", {"batch_id": job.batch_id, "error": str(exc)})
             return
 
+        transcribe_s = time.monotonic() - t0
+        self.total_transcribe_s += transcribe_s
+        rtf = (transcribe_s / job.duration_s) if job.duration_s > 0 else 0.0
+
         verified = self.logger.append_and_verify(
             batch_id=job.batch_id,
             wav_path=job.wav_path,
             duration_s=job.duration_s,
             text=text,
+            transcribe_s=transcribe_s,
+            rtf=rtf,
         )
+        timing = f"(rec {job.duration_s:.1f}s, stt {transcribe_s:.2f}s, {rtf:.2f}x)"
         if verified:
             try:
                 job.wav_path.unlink(missing_ok=True)
@@ -172,13 +234,13 @@ class TranscriptionWorker:
                     f"[Batch #{job.batch_id}]: Warning — could not delete WAV: {exc}"
                 )
             self.processed_count += 1
-            self.logger.emit(f"[Batch #{job.batch_id}]: Processed ✓")
+            self.logger.emit(f"[Batch #{job.batch_id}]: Processed ✓ {timing}")
             self.logger.emit(f"  {text}" if text else "  (no speech)")
         else:
             self.preserved_count += 1
             self.processed_count += 1
             self.logger.emit(
-                f"[Batch #{job.batch_id}]: Processed (log verification failed — "
+                f"[Batch #{job.batch_id}]: Processed {timing} (log verification failed — "
                 f"WAV preserved: {job.wav_path})"
             )
             self.logger.emit(f"  {text}" if text else "  (no speech)")
@@ -186,7 +248,7 @@ class TranscriptionWorker:
         if text:
             prepend_space = len(self.texts) > 0
             self.texts.append(text)
-            if self.config.type_text:
+            if self.config.type_text and not (self.config.focus_guard and self.focus_lost):
                 ok, reason = inject_text(
                     text,
                     expected_window=self.expected_window,
@@ -195,15 +257,23 @@ class TranscriptionWorker:
                 )
                 if not ok:
                     if reason == "focus_changed":
-                        if not self.focus_lost_warned:
-                            self.focus_lost_warned = True
-                            self.logger.emit(
-                                "Focus changed — skipping wtype; full text will copy to clipboard at turn end."
-                            )
+                        self.focus_lost = True
+                        self.logger.emit(
+                            "Focus changed — pausing wtype for the rest of this turn; "
+                            "full text will copy to clipboard at turn end."
+                        )
                     else:
                         self.logger.emit(
                             f"[Batch #{job.batch_id}]: wtype failed ({reason}); "
                             "text saved to log & clipboard at turn end."
                         )
 
-        self._emit_event("batch_processed", {"batch_id": job.batch_id, "text": text})
+        self._emit_event(
+            "batch_processed",
+            {
+                "batch_id": job.batch_id,
+                "text": text,
+                "transcribe_s": transcribe_s,
+                "rtf": rtf,
+            },
+        )

@@ -27,7 +27,7 @@ def test_append_and_verify_writes_jsonl_and_history(tmp_path: Path) -> None:
     _write_dummy_wav(wav_path)
 
     logger = SessionLogger("20261229-120000", session_dir, history, stream=io.StringIO())
-    assert logger.append_and_verify(1, wav_path, 0.2, "hello world") is True
+    assert logger.append_and_verify(1, wav_path, 5.0, "hello world", transcribe_s=1.234, rtf=0.247) is True
 
     lines = logger.jsonl_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1
@@ -35,7 +35,30 @@ def test_append_and_verify_writes_jsonl_and_history(tmp_path: Path) -> None:
     assert record["batch_id"] == 1
     assert record["text"] == "hello world"
     assert record["status"] == "processed"
-    assert "hello world" in history.read_text(encoding="utf-8")
+    assert record["transcribe_s"] == 1.234
+    assert record["rtf"] == 0.247
+    history_text = history.read_text(encoding="utf-8")
+    assert "hello world" in history_text
+    assert "rec 5.0s, stt 1.23s, 0.25x" in history_text
+
+
+def test_append_skipped_silence_verifies_and_logs(tmp_path: Path) -> None:
+    session_dir = tmp_path / "sessions" / "s_sil"
+    history = tmp_path / "history.log"
+    wav_path = session_dir / "batch_001.wav"
+    _write_dummy_wav(wav_path)
+
+    logger = SessionLogger("s_sil", session_dir, history, stream=io.StringIO())
+    assert logger.append_skipped_silence(1, wav_path, 30.0, peak_rms=42.6) is True
+
+    record = json.loads(logger.jsonl_path.read_text(encoding="utf-8").strip())
+    assert record["batch_id"] == 1
+    assert record["status"] == "skipped_silence"
+    assert record["text"] == ""
+    assert record["peak_rms"] == 42.6
+    history_text = history.read_text(encoding="utf-8")
+    assert "[SKIPPED: silence]" in history_text
+    assert "peak_rms=43" in history_text
 
 
 def test_append_and_verify_returns_false_when_verify_fails(tmp_path: Path) -> None:
@@ -62,7 +85,7 @@ def test_recovery_transcribes_verified_and_keeps_failed(tmp_path: Path) -> None:
         def load(self) -> None:
             pass
 
-        def transcribe(self, wav_path: Path) -> str:
+        def transcribe(self, wav_path: Path, initial_prompt: str | None = None) -> str:
             if wav_path.name == "batch_002.wav":
                 raise RuntimeError("boom")
             return "recovered text"

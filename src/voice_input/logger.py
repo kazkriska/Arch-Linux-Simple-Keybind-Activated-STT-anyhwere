@@ -75,10 +75,12 @@ class SessionLogger:
         wav_path: Path,
         duration_s: float,
         text: str,
+        transcribe_s: float | None = None,
+        rtf: float | None = None,
     ) -> bool:
         """Append a processed batch record, fsync it, and verify by read-back."""
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        record = {
+        record: dict = {
             "session_id": self.session_id,
             "batch_id": batch_id,
             "timestamp": timestamp,
@@ -87,13 +89,60 @@ class SessionLogger:
             "text": text,
             "status": "processed",
         }
+        if transcribe_s is not None:
+            record["transcribe_s"] = round(float(transcribe_s), 3)
+        if rtf is not None:
+            record["rtf"] = round(float(rtf), 3)
         line = json.dumps(record, ensure_ascii=False) + "\n"
 
+        if transcribe_s is not None:
+            rtf_val = float(rtf) if rtf is not None else 0.0
+            timing = f"rec {record['duration_s']:.1f}s, stt {float(transcribe_s):.2f}s, {rtf_val:.2f}x"
+        else:
+            timing = f"{record['duration_s']:.1f}s"
+
+        display_text = text if text else "(no speech)"
+        history_line = (
+            f"[{timestamp}] [{self.session_id}] "
+            f"[Batch #{batch_id}] ({timing}): {display_text}\n"
+        )
+
+        return self._write_and_verify(record, line, history_line)
+
+    def append_skipped_silence(
+        self,
+        batch_id: int,
+        wav_path: Path,
+        duration_s: float,
+        peak_rms: float,
+    ) -> bool:
+        """Append a skipped-silence record, fsync it, and verify by read-back."""
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        record: dict = {
+            "session_id": self.session_id,
+            "batch_id": batch_id,
+            "timestamp": timestamp,
+            "wav_name": Path(wav_path).name,
+            "duration_s": round(float(duration_s), 2),
+            "text": "",
+            "peak_rms": round(float(peak_rms), 1),
+            "status": "skipped_silence",
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        history_line = (
+            f"[{timestamp}] [{self.session_id}] "
+            f"[Batch #{batch_id}] (rec {record['duration_s']:.1f}s, "
+            f"peak_rms={record['peak_rms']:.0f}) [SKIPPED: silence]\n"
+        )
+
+        return self._write_and_verify(record, line, history_line)
+
+    def _write_and_verify(self, record: dict, jsonl_line: str, history_line: str) -> bool:
         with self._lock:
             try:
                 self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.jsonl_path, "a", encoding="utf-8") as fh:
-                    fh.write(line)
+                    fh.write(jsonl_line)
                     fh.flush()
                     os.fsync(fh.fileno())
             except OSError:
@@ -104,11 +153,6 @@ class SessionLogger:
 
             try:
                 self.history_log_path.parent.mkdir(parents=True, exist_ok=True)
-                display_text = text if text else "(no speech)"
-                history_line = (
-                    f"[{timestamp}] [{self.session_id}] "
-                    f"[Batch #{batch_id}] ({record['duration_s']:.1f}s): {display_text}\n"
-                )
                 with open(self.history_log_path, "a", encoding="utf-8") as hf:
                     hf.write(history_line)
                     hf.flush()
@@ -180,6 +224,6 @@ class SessionLogger:
         return (
             parsed.get("session_id") == expected["session_id"]
             and parsed.get("batch_id") == expected["batch_id"]
-            and parsed.get("text") == expected["text"]
-            and parsed.get("status") == "processed"
+            and parsed.get("text") == expected.get("text")
+            and parsed.get("status") == expected["status"]
         )

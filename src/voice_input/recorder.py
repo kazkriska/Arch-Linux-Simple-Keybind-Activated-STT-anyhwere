@@ -1,4 +1,4 @@
-"""Continuous PipeWire audio capture, streaming WAV writer, and smart chunker."""
+"""Continuous PipeWire audio capture, streaming WAV writer, and adaptive chunker."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from typing import BinaryIO, Callable
 
 from voice_input.config import Config
 from voice_input.logger import SessionLogger
+
+_EPS = 1e-9
 
 
 def compute_rms(pcm_bytes: bytes) -> float:
@@ -118,7 +120,9 @@ class BatchJob:
     batch_id: int
     wav_path: Path
     duration_s: float
-    split_reason: str  # "max_length" | "pause_split" | "stopped"
+    split_reason: str  # "worker_ready" | "dip_split" | "pause_split" | "max_length" | "silence" | "stopped"
+    peak_rms: float = 0.0
+    has_speech: bool = True
 
 
 def _pw_record_supports_raw(pw_path: str) -> bool:
@@ -186,8 +190,18 @@ def check_audio_backend(config: Config) -> list[str]:
     return cmd
 
 
+_SPLIT_LABELS = {
+    "max_length": "Max Length Reached",
+    "pause_split": "Pause Split",
+    "dip_split": "Dip Split",
+    "worker_ready": "Worker Ready",
+    "silence": "Silence Window",
+    "stopped": "Recording Stopped",
+}
+
+
 class AudioChunker:
-    """Streams raw PCM into rolling WAV batches with smart pause splitting."""
+    """Streams raw PCM into rolling WAV batches with demand-driven adaptive splitting."""
 
     def __init__(
         self,
@@ -197,6 +211,7 @@ class AudioChunker:
         logger: SessionLogger,
         stop_event: threading.Event,
         is_worker_busy: Callable[[], bool] | None = None,
+        on_enqueue: Callable[[], None] | None = None,
         pcm_stream: BinaryIO | None = None,
         on_event: Callable[[str, dict], None] | None = None,
     ) -> None:
@@ -206,6 +221,7 @@ class AudioChunker:
         self.logger = logger
         self.stop_event = stop_event
         self.is_worker_busy = is_worker_busy or (lambda: False)
+        self._on_enqueue = on_enqueue
         self._pcm_stream = pcm_stream
         self._on_event = on_event
 
@@ -227,7 +243,14 @@ class AudioChunker:
             sample_width=self.config.sample_width,
         )
 
-    def _seal_and_enqueue(self, writer: StreamingWavWriter, batch_id: int, reason: str) -> None:
+    def _seal_and_enqueue(
+        self,
+        writer: StreamingWavWriter,
+        batch_id: int,
+        reason: str,
+        peak_rms: float,
+        has_speech: bool,
+    ) -> None:
         duration = writer.duration_s
         writer.close()
         if writer.data_bytes == 0:
@@ -238,27 +261,34 @@ class AudioChunker:
         self.total_duration_s += duration
         rounded_s = round(duration)
 
-        if reason == "max_length":
-            self.logger.emit(f"[Batch #{batch_id}]: Max Length Reached ({rounded_s}s)")
-        elif reason == "pause_split":
-            self.logger.emit(f"[Batch #{batch_id}]: Pause Split ({rounded_s}s)")
-        else:
-            self.logger.emit(f"[Batch #{batch_id}]: Recording Stopped ({rounded_s}s)")
+        label = _SPLIT_LABELS.get(reason, "Recording Stopped")
+        self.logger.emit(f"[Batch #{batch_id}]: {label} ({rounded_s}s)")
 
         job = BatchJob(
             batch_id=batch_id,
             wav_path=writer.path,
             duration_s=duration,
             split_reason=reason,
+            peak_rms=peak_rms,
+            has_speech=has_speech,
         )
         was_busy = self.is_worker_busy() or not self.batch_queue.empty()
+        if self._on_enqueue is not None:
+            self._on_enqueue()
         self.batch_queue.put(job)
         if was_busy:
             self.logger.emit(f"[Batch #{batch_id}]: Queued for processing")
 
         self._emit_event(
             "batch_sealed",
-            {"batch_id": batch_id, "duration_s": duration, "reason": reason, "queued": was_busy},
+            {
+                "batch_id": batch_id,
+                "duration_s": duration,
+                "reason": reason,
+                "queued": was_busy,
+                "has_speech": has_speech,
+                "peak_rms": peak_rms,
+            },
         )
 
     def terminate_capture(self) -> None:
@@ -308,6 +338,11 @@ class AudioChunker:
         last_sync_at = time.monotonic()
         last_elapsed_shown = -1
         silence_ms = 0.0
+        peak_rms = 0.0
+        has_speech = False
+        speech_rms_ema = 0.0
+        grace_started_at: float | None = None
+
         bytes_per_read = self.config.bytes_per_read
         bytes_per_sec = self.config.bytes_per_second
         frame_bytes = self.config.channels * self.config.sample_width
@@ -335,6 +370,10 @@ class AudioChunker:
                     last_sync_at = time.monotonic()
                     last_elapsed_shown = -1
                     silence_ms = 0.0
+                    peak_rms = 0.0
+                    has_speech = False
+                    speech_rms_ema = 0.0
+                    grace_started_at = None
 
                 writer.write(chunk)
                 elapsed = writer.duration_s
@@ -348,27 +387,74 @@ class AudioChunker:
                     writer.sync()
                     last_sync_at = now
 
-                # Track silence duration for soft pause splitting between 30s–60s.
                 rms = compute_rms(chunk)
+                peak_rms = max(peak_rms, rms)
                 chunk_ms = (len(chunk) / bytes_per_sec) * 1000.0
-                if rms < self.config.silence_rms_threshold:
+                is_silent_frame = rms < self.config.silence_rms_threshold
+                if is_silent_frame:
                     silence_ms += chunk_ms
                 else:
                     silence_ms = 0.0
+                    has_speech = True
+                    speech_rms_ema = (
+                        rms if speech_rms_ema == 0.0 else (0.3 * rms + 0.7 * speech_rms_ema)
+                    )
 
-                if elapsed >= self.config.hard_chunk_seconds:
-                    self._seal_and_enqueue(writer, batch_id, "max_length")
-                    batch_id += 1
-                    writer = None
-                    silence_ms = 0.0
+                worker_free = (not self.is_worker_busy()) and self.batch_queue.empty()
+                split_reason: str | None = None
+
+                if elapsed >= self.config.hard_chunk_seconds - _EPS:
+                    split_reason = (
+                        "silence"
+                        if (self.config.silence_skip and not has_speech)
+                        else "max_length"
+                    )
                 elif (
-                    elapsed >= self.config.soft_chunk_seconds
-                    and silence_ms >= self.config.silence_split_ms
+                    self.config.silence_skip
+                    and not has_speech
+                    and elapsed >= self.config.soft_chunk_seconds - _EPS
                 ):
-                    self._seal_and_enqueue(writer, batch_id, "pause_split")
+                    split_reason = "silence"
+                elif worker_free and (has_speech or not self.config.silence_skip):
+                    if (
+                        self.config.early_pause_seconds - _EPS <= elapsed < self.config.min_chunk_seconds - _EPS
+                        and silence_ms >= self.config.short_pause_ms - _EPS
+                    ):
+                        split_reason = "pause_split"
+                    elif elapsed >= self.config.min_chunk_seconds - _EPS:
+                        if grace_started_at is None:
+                            grace_started_at = elapsed
+                        is_dip = is_silent_frame or (
+                            speech_rms_ema > 0.0
+                            and rms < self.config.dip_rms_ratio * speech_rms_ema
+                        )
+                        if self.config.grace_window_seconds <= 0.0:
+                            split_reason = "worker_ready"
+                        elif is_dip:
+                            split_reason = "pause_split" if is_silent_frame else "dip_split"
+                        elif (elapsed - grace_started_at) >= self.config.grace_window_seconds - _EPS:
+                            split_reason = "worker_ready"
+                else:
+                    grace_started_at = None
+                    if (
+                        elapsed >= self.config.soft_chunk_seconds - _EPS
+                        and silence_ms >= self.config.silence_split_ms - _EPS
+                    ):
+                        split_reason = (
+                            "silence"
+                            if (self.config.silence_skip and not has_speech)
+                            else "pause_split"
+                        )
+
+                if split_reason is not None:
+                    self._seal_and_enqueue(writer, batch_id, split_reason, peak_rms, has_speech)
                     batch_id += 1
                     writer = None
                     silence_ms = 0.0
+                    peak_rms = 0.0
+                    has_speech = False
+                    speech_rms_ema = 0.0
+                    grace_started_at = None
 
         finally:
             if owns_proc:
@@ -385,7 +471,7 @@ class AudioChunker:
                         self.logger.emit(f"Audio capture notice: {stderr_tail}")
 
             if writer is not None:
-                self._seal_and_enqueue(writer, batch_id, "stopped")
+                self._seal_and_enqueue(writer, batch_id, "stopped", peak_rms, has_speech)
 
             # Always send sentinel so the transcription worker drains and exits cleanly.
             self.batch_queue.put(None)

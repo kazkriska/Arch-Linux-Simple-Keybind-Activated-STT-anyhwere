@@ -16,7 +16,7 @@ from voice_input.transcriber import WhisperEngine
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="voice-input",
-        description="Local Whisper STT engine with smart 30-60s chunking and crash recovery.",
+        description="Local Whisper STT engine with demand-driven streaming and crash recovery.",
     )
     parser.add_argument(
         "--model-path",
@@ -31,16 +31,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for session WAV chunks and logs (default: ~/.local/state/voice-input).",
     )
     parser.add_argument(
+        "--early-pause",
+        type=float,
+        default=3.0,
+        help="Seconds before allowing early pause cuts while STT worker is idle (default: 3).",
+    )
+    parser.add_argument(
+        "--min-chunk",
+        type=float,
+        default=5.0,
+        help="Minimum seconds before cutting and feeding the idle STT worker (default: 5).",
+    )
+    parser.add_argument(
+        "--grace-window",
+        type=float,
+        default=1.5,
+        help="Extra seconds to wait for a pause/energy dip before forcing a worker-ready cut (default: 1.5).",
+    )
+    parser.add_argument(
         "--soft-limit",
         type=float,
         default=30.0,
-        help="Seconds before enabling silence/pause-based batch splits (default: 30).",
+        help="Seconds before pause split when worker is busy or pure-silence ceiling (default: 30).",
     )
     parser.add_argument(
         "--hard-limit",
         type=float,
         default=60.0,
         help="Maximum seconds per batch before forced split (default: 60).",
+    )
+    parser.add_argument(
+        "--silence-rms",
+        type=float,
+        default=150.0,
+        help="RMS threshold for silence detection and quiet-chunk skipping (default: 150).",
+    )
+    parser.add_argument(
+        "--no-silence-skip",
+        action="store_true",
+        help="Send silent chunks to Whisper instead of skipping them.",
+    )
+    parser.add_argument(
+        "--beam-size",
+        type=int,
+        default=2,
+        help="Whisper beam size (default: 2; lower is faster on CPU).",
     )
     parser.add_argument(
         "--no-type",
@@ -62,8 +97,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _config_from_args(args: argparse.Namespace) -> Config:
     kwargs: dict = {
+        "early_pause_seconds": args.early_pause,
+        "min_chunk_seconds": args.min_chunk,
+        "grace_window_seconds": args.grace_window,
         "soft_chunk_seconds": args.soft_limit,
         "hard_chunk_seconds": args.hard_limit,
+        "silence_rms_threshold": args.silence_rms,
+        "silence_skip": not args.no_silence_skip,
+        "beam_size": args.beam_size,
         "type_text": not args.no_type,
         "focus_guard": not args.no_focus_guard,
     }
