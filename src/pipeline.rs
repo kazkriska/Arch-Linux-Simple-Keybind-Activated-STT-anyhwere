@@ -167,6 +167,21 @@ impl VoiceInputPipeline {
             ),
         };
 
+        if self.config.chunking.mode == crate::config::ChunkingMode::Stream {
+            return crate::streaming::run_streaming_turn(
+                &self.config,
+                session_id,
+                session_dir,
+                logger,
+                self.engine.clone(),
+                self.output.clone(),
+                self.controller.clone(),
+                self.cached_capture_cmd.clone(),
+                reader,
+                self.on_event.clone(),
+            );
+        }
+
         // Load model BEFORE starting audio capture (locked v2 design decision).
         logger.emit("Loading model ....");
         self.emit_event(PipelineEvent::LoadingModel);

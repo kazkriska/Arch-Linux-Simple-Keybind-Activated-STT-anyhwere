@@ -131,26 +131,32 @@ pub struct EngineConfig {
     pub language: Option<String>,
     /// Translate non-English speech to English (supported by Whisper).
     pub translate_to_english: bool,
-    /// Decoding beam size (`1` = fastest greedy decoding, `2` = default speed/accuracy balance, `5` = max accuracy).
+    /// Decoding beam size (`1` = fastest greedy decoding, `2` = balanced, `5` = max accuracy in batch mode).
     #[schemars(range(min = 1, max = 16))]
     pub beam_size: u32,
-    /// Decoding temperature (`0.0` = deterministic greedy/beam decoding, prevents retry stalls).
+    /// Decoding base temperature (`0.0` = deterministic first pass).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub temperature: f32,
+    /// Temperature fallback increment when Whisper detects low-confidence / garbled decodes (`0.2` default; `0.0` disables fallback).
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub temperature_inc: f32,
     /// Number of CPU threads for inference (`0` = auto-detect sensible physical core count).
     pub threads: u32,
     /// Enable GPU acceleration when compiled with a GPU feature (`vulkan`, `cuda`, `hipblas`, `intel-sycl`).
-    /// On Intel laptops with integrated graphics, compile with `--features vulkan` and leave `true`.
+    /// Defaults to `false` because modern Intel CPUs (AVX2/AVX-512) are often faster and more accurate than older iGPU Vulkan;
+    /// run `voice-input benchmark` to compare CPU vs. Vulkan on your machine before enabling.
     pub use_gpu: bool,
     /// GPU device index to use when `use_gpu = true` (default `0`).
     pub gpu_device: i32,
-    /// Enable flash attention in `whisper.cpp` (lower memory usage and faster inference).
+    /// Enable flash attention in `whisper.cpp` (default `false` to avoid Intel Vulkan FP16 precision artifacts).
     pub flash_attention: bool,
+    /// Whisper audio context size (`0` = full 30s default; lower values e.g. `512` speed up short clips at a small accuracy trade-off).
+    pub audio_ctx: u32,
     /// Allow internal conditioning on previous Whisper segments when no cross-chunk `initial_prompt` is passed.
     pub condition_on_previous_text: bool,
-    /// Number of trailing words from prior batches passed as `initial_prompt` for cross-chunk continuity (`0` disables).
+    /// Number of trailing words from prior batches passed as `initial_prompt` (`0` default to prevent cross-chunk prompt copying hallucinations).
     pub prompt_context_words: usize,
-    /// Optional static vocabulary/prompt prefix prepended before rolling chunk context (e.g. jargon, names, Hinglish cues).
+    /// Optional static vocabulary/prompt prefix prepended before rolling chunk context (e.g. jargon, names).
     pub initial_prompt_prefix: Option<String>,
     /// Suppress non-speech / blank hallucination tokens in Whisper.
     pub suppress_non_speech_tokens: bool,
@@ -173,14 +179,16 @@ impl Default for EngineConfig {
             model_path: PathBuf::from("~/.local/share/voice-input/models/ggml-small-q8_0.bin"),
             language: Some("en".to_string()),
             translate_to_english: false,
-            beam_size: 2,
+            beam_size: 1,
             temperature: 0.0,
+            temperature_inc: 0.2,
             threads: 0,
-            use_gpu: true,
+            use_gpu: false,
             gpu_device: 0,
-            flash_attention: true,
+            flash_attention: false,
+            audio_ctx: 0,
             condition_on_previous_text: true,
-            prompt_context_words: 20,
+            prompt_context_words: 0,
             initial_prompt_prefix: None,
             suppress_non_speech_tokens: true,
             idle_unload_secs: 300,
@@ -266,40 +274,91 @@ impl AudioConfig {
     }
 }
 
-/// Demand-driven adaptive chunking & silence gating settings (`v2.1` algorithm).
+/// Strategy for turning continuous microphone audio into transcribed output.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkingMode {
+    /// True low-latency streaming via LocalAgreement-2: re-transcribes the active rolling utterance
+    /// every `stream_step_ms`, committing words incrementally (1–4 words at a time) once consecutive
+    /// passes agree, with zero mid-word cuts. Works best with fast ONNX engines (Parakeet / Moonshine).
+    Stream,
+    /// Clean 30s–60s batching: never cuts early at 5–10s; splits only on genuine silence after
+    /// `soft_chunk_seconds` (30s), at `hard_chunk_seconds` (60s), or when you stop the turn.
+    /// Ideal for maximum Whisper accuracy with full sentence context.
+    Batch,
+    /// Demand-driven adaptive chunking (v2.1): splits on genuine silence pauses once the worker is idle.
+    Adaptive,
+}
+
+/// Chunking, streaming (LocalAgreement-2), and silence gating settings.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChunkingConfig {
-    /// Seconds before allowing early pause cuts when the STT worker is idle.
+    /// Operating mode (`stream` = LocalAgreement-2 live streaming, `batch` = 30s–60s clean batches, `adaptive` = pause-driven worker cuts).
+    pub mode: ChunkingMode,
+    /// Minimum cumulative milliseconds of audio above `silence_rms_threshold` before treating a chunk/utterance as speech.
+    /// Prevents short background clicks/breaths from triggering Whisper hallucinations like `"for all of you."`.
+    pub min_speech_ms: u64,
+    /// Streaming mode: interval in milliseconds between LocalAgreement-2 inference passes while speaking.
+    #[schemars(range(min = 250, max = 10000))]
+    pub stream_step_ms: u64,
+    /// Streaming mode: minimum milliseconds of utterance audio before running the first streaming pass.
+    #[schemars(range(min = 200, max = 10000))]
+    pub stream_min_audio_ms: u64,
+    /// Streaming mode: continuous silence in milliseconds that commits the remaining utterance tail and resets the rolling buffer.
+    #[schemars(range(min = 200, max = 5000))]
+    pub stream_pause_commit_ms: u64,
+    /// Streaming mode: maximum seconds in one rolling utterance buffer before forcing a clean commit & rotation.
+    pub stream_max_utterance_secs: f64,
+    /// Streaming mode: how many consecutive inference passes must agree on a prefix word before committing it (`2` = LocalAgreement-2).
+    #[schemars(range(min = 1, max = 4))]
+    pub stream_agreement_passes: usize,
+    /// Streaming mode: trailing words held back during mid-utterance commits so the currently-spoken word is never typed prematurely.
+    #[schemars(range(min = 0, max = 5))]
+    pub stream_holdback_words: usize,
+
+    /// Adaptive mode: seconds before allowing early pause cuts when the STT worker is idle.
     pub early_pause_seconds: f64,
-    /// Target minimum seconds before feeding the idle STT worker (enters grace window).
+    /// Adaptive mode: target minimum seconds before feeding the idle STT worker.
     pub min_chunk_seconds: f64,
-    /// Extra seconds after `min_chunk_seconds` to wait for a pause or amplitude dip before forcing a cut.
+    /// Adaptive mode: extra seconds after `min_chunk_seconds` to wait for a pause before forcing a cut.
     pub grace_window_seconds: f64,
-    /// Brief silence duration in milliseconds needed to trigger an early pause cut.
+    /// Adaptive mode: brief silence duration in milliseconds needed to trigger an early pause cut.
     pub short_pause_ms: u64,
-    /// Fraction of rolling speech RMS EMA below which an inter-word energy dip triggers a `dip_split` (`0.0..=1.0`).
+    /// Adaptive mode: allow cutting on intra-speech amplitude dips (`dip_rms_ratio`).
+    /// Disabled by default (`false`) because single-frame dips can slice compound words in half.
+    pub enable_dip_split: bool,
+    /// Adaptive mode: fraction of rolling speech RMS EMA below which an energy dip triggers `dip_split` (`0.0..=1.0`).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub dip_rms_ratio: f64,
-    /// Seconds before pause-splitting while the STT worker is busy, or ceiling for pure-silence batches.
+    /// Batch & Adaptive modes: seconds before pause-splitting (`30.0`s default) or pure-silence ceiling.
     pub soft_chunk_seconds: f64,
-    /// Maximum seconds per batch before forcing a split (`max_length` OOM/latency cap).
+    /// Batch & Adaptive modes: maximum seconds per batch before forcing a split (`60.0`s OOM/latency cap).
     pub hard_chunk_seconds: f64,
     /// Signed 16-bit PCM RMS amplitude threshold separating silence from speech (`0..32768`, default `150.0`).
     pub silence_rms_threshold: f64,
-    /// Continuous silence duration in milliseconds required for a busy-backlog pause split.
+    /// Continuous silence duration in milliseconds required for a batch/backlog pause split.
     pub silence_split_ms: u64,
-    /// Skip calling the STT engine on pure-silence batches (prevents Whisper hallucinations like `"Thank you."`).
+    /// Skip calling the STT engine on pure-silence batches (prevents Whisper hallucinations).
     pub silence_skip: bool,
 }
 
 impl Default for ChunkingConfig {
     fn default() -> Self {
         Self {
+            mode: ChunkingMode::Stream,
+            min_speech_ms: 300,
+            stream_step_ms: 1000,
+            stream_min_audio_ms: 800,
+            stream_pause_commit_ms: 600,
+            stream_max_utterance_secs: 25.0,
+            stream_agreement_passes: 2,
+            stream_holdback_words: 1,
             early_pause_seconds: 3.0,
             min_chunk_seconds: 5.0,
             grace_window_seconds: 1.5,
             short_pause_ms: 250,
+            enable_dip_split: false,
             dip_rms_ratio: 0.30,
             soft_chunk_seconds: 30.0,
             hard_chunk_seconds: 60.0,
@@ -342,18 +401,18 @@ pub enum ClipboardBackend {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
-    /// Enable live typing of each transcribed batch into the active window.
+    /// Enable live typing of each transcribed phrase/batch into the active window.
     pub type_text: bool,
     /// Which typing tool to invoke (`wtype`, `ydotool`, `dotool`, or `none`).
     pub typing_backend: TypingBackend,
     /// Inter-keystroke delay in milliseconds passed to `wtype -d <ms>` or `ydotool --key-delay <ms>`.
-    /// Increase (e.g. `5`–`15`) if Electron/Chromium/XWayland apps drop characters.
+    /// Default `6` gives a smooth live-typing glide and prevents Electron/Chromium/XWayland dropped keys (`0` = instant).
     pub wtype_delay_ms: u32,
     /// Additional raw CLI arguments inserted before `--` when invoking the typing backend.
     pub wtype_extra_args: Vec<String>,
     /// Timeout in seconds for each typing subprocess invocation.
     pub typing_timeout_secs: u64,
-    /// Insert a leading space before batches #2+ so streamed chunks do not run together.
+    /// Insert a leading space before subsequent streamed phrases/batches so words do not run together.
     pub prepend_space_between_chunks: bool,
     /// Append a trailing space at the end of a typed chunk/turn.
     pub trailing_space: bool,
@@ -374,7 +433,7 @@ impl Default for OutputConfig {
         Self {
             type_text: true,
             typing_backend: TypingBackend::Wtype,
-            wtype_delay_ms: 0,
+            wtype_delay_ms: 6,
             wtype_extra_args: Vec::new(),
             typing_timeout_secs: 10,
             prepend_space_between_chunks: true,
@@ -677,11 +736,23 @@ impl Config {
         if c.silence_rms_threshold < 0.0 {
             bail!("silence_rms_threshold must be >= 0");
         }
+        if c.stream_step_ms < 100 {
+            bail!("chunking.stream_step_ms must be >= 100");
+        }
+        if c.stream_max_utterance_secs <= 1.0 {
+            bail!("chunking.stream_max_utterance_secs must be > 1.0");
+        }
+        if c.stream_agreement_passes < 1 {
+            bail!("chunking.stream_agreement_passes must be >= 1");
+        }
         if self.engine.beam_size < 1 {
             bail!("engine.beam_size must be >= 1");
         }
         if !(0.0..=1.0).contains(&self.engine.temperature) {
             bail!("engine.temperature must be between 0.0 and 1.0");
+        }
+        if !(0.0..=1.0).contains(&self.engine.temperature_inc) {
+            bail!("engine.temperature_inc must be between 0.0 and 1.0");
         }
         if self.audio.sample_rate == 0 || self.audio.channels == 0 {
             bail!("audio.sample_rate and audio.channels must be > 0");

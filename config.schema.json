@@ -12,14 +12,16 @@
         "model_path": "~/.local/share/voice-input/models/ggml-small-q8_0.bin",
         "language": "en",
         "translate_to_english": false,
-        "beam_size": 2,
+        "beam_size": 1,
         "temperature": 0.0,
+        "temperature_inc": 0.20000000298023224,
         "threads": 0,
-        "use_gpu": true,
+        "use_gpu": false,
         "gpu_device": 0,
-        "flash_attention": true,
+        "flash_attention": false,
+        "audio_ctx": 0,
         "condition_on_previous_text": true,
-        "prompt_context_words": 20,
+        "prompt_context_words": 0,
         "initial_prompt_prefix": null,
         "suppress_non_speech_tokens": true,
         "idle_unload_secs": 300,
@@ -59,10 +61,19 @@
       "description": "Demand-driven v2.1 adaptive chunking and silence gating thresholds.",
       "$ref": "#/$defs/ChunkingConfig",
       "default": {
+        "mode": "stream",
+        "min_speech_ms": 300,
+        "stream_step_ms": 1000,
+        "stream_min_audio_ms": 800,
+        "stream_pause_commit_ms": 600,
+        "stream_max_utterance_secs": 25.0,
+        "stream_agreement_passes": 2,
+        "stream_holdback_words": 1,
         "early_pause_seconds": 3.0,
         "min_chunk_seconds": 5.0,
         "grace_window_seconds": 1.5,
         "short_pause_ms": 250,
+        "enable_dip_split": false,
         "dip_rms_ratio": 0.3,
         "soft_chunk_seconds": 30.0,
         "hard_chunk_seconds": 60.0,
@@ -77,7 +88,7 @@
       "default": {
         "type_text": true,
         "typing_backend": "wtype",
-        "wtype_delay_ms": 0,
+        "wtype_delay_ms": 6,
         "wtype_extra_args": [],
         "typing_timeout_secs": 10,
         "prepend_space_between_chunks": true,
@@ -170,20 +181,28 @@
           "default": false
         },
         "beam_size": {
-          "description": "Decoding beam size (`1` = fastest greedy decoding, `2` = default speed/accuracy balance, `5` = max accuracy).",
+          "description": "Decoding beam size (`1` = fastest greedy decoding, `2` = balanced, `5` = max accuracy in batch mode).",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "maximum": 16,
-          "default": 2
+          "default": 1
         },
         "temperature": {
-          "description": "Decoding temperature (`0.0` = deterministic greedy/beam decoding, prevents retry stalls).",
+          "description": "Decoding base temperature (`0.0` = deterministic first pass).",
           "type": "number",
           "format": "float",
           "minimum": 0.0,
           "maximum": 1.0,
           "default": 0.0
+        },
+        "temperature_inc": {
+          "description": "Temperature fallback increment when Whisper detects low-confidence / garbled decodes (`0.2` default; `0.0` disables fallback).",
+          "type": "number",
+          "format": "float",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.20000000298023224
         },
         "threads": {
           "description": "Number of CPU threads for inference (`0` = auto-detect sensible physical core count).",
@@ -193,9 +212,9 @@
           "default": 0
         },
         "use_gpu": {
-          "description": "Enable GPU acceleration when compiled with a GPU feature (`vulkan`, `cuda`, `hipblas`, `intel-sycl`).\nOn Intel laptops with integrated graphics, compile with `--features vulkan` and leave `true`.",
+          "description": "Enable GPU acceleration when compiled with a GPU feature (`vulkan`, `cuda`, `hipblas`, `intel-sycl`).\nDefaults to `false` because modern Intel CPUs (AVX2/AVX-512) are often faster and more accurate than older iGPU Vulkan;\nrun `voice-input benchmark` to compare CPU vs. Vulkan on your machine before enabling.",
           "type": "boolean",
-          "default": true
+          "default": false
         },
         "gpu_device": {
           "description": "GPU device index to use when `use_gpu = true` (default `0`).",
@@ -204,9 +223,16 @@
           "default": 0
         },
         "flash_attention": {
-          "description": "Enable flash attention in `whisper.cpp` (lower memory usage and faster inference).",
+          "description": "Enable flash attention in `whisper.cpp` (default `false` to avoid Intel Vulkan FP16 precision artifacts).",
           "type": "boolean",
-          "default": true
+          "default": false
+        },
+        "audio_ctx": {
+          "description": "Whisper audio context size (`0` = full 30s default; lower values e.g. `512` speed up short clips at a small accuracy trade-off).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
         },
         "condition_on_previous_text": {
           "description": "Allow internal conditioning on previous Whisper segments when no cross-chunk `initial_prompt` is passed.",
@@ -214,14 +240,14 @@
           "default": true
         },
         "prompt_context_words": {
-          "description": "Number of trailing words from prior batches passed as `initial_prompt` for cross-chunk continuity (`0` disables).",
+          "description": "Number of trailing words from prior batches passed as `initial_prompt` (`0` default to prevent cross-chunk prompt copying hallucinations).",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "default": 20
+          "default": 0
         },
         "initial_prompt_prefix": {
-          "description": "Optional static vocabulary/prompt prefix prepended before rolling chunk context (e.g. jargon, names, Hinglish cues).",
+          "description": "Optional static vocabulary/prompt prefix prepended before rolling chunk context (e.g. jargon, names).",
           "type": [
             "string",
             "null"
@@ -453,36 +479,99 @@
       ]
     },
     "ChunkingConfig": {
-      "description": "Demand-driven adaptive chunking & silence gating settings (`v2.1` algorithm).",
+      "description": "Chunking, streaming (LocalAgreement-2), and silence gating settings.",
       "type": "object",
       "properties": {
+        "mode": {
+          "description": "Operating mode (`stream` = LocalAgreement-2 live streaming, `batch` = 30s–60s clean batches, `adaptive` = pause-driven worker cuts).",
+          "$ref": "#/$defs/ChunkingMode",
+          "default": "stream"
+        },
+        "min_speech_ms": {
+          "description": "Minimum cumulative milliseconds of audio above `silence_rms_threshold` before treating a chunk/utterance as speech.\nPrevents short background clicks/breaths from triggering Whisper hallucinations like `\"for all of you.\"`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 300
+        },
+        "stream_step_ms": {
+          "description": "Streaming mode: interval in milliseconds between LocalAgreement-2 inference passes while speaking.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 250,
+          "maximum": 10000,
+          "default": 1000
+        },
+        "stream_min_audio_ms": {
+          "description": "Streaming mode: minimum milliseconds of utterance audio before running the first streaming pass.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 200,
+          "maximum": 10000,
+          "default": 800
+        },
+        "stream_pause_commit_ms": {
+          "description": "Streaming mode: continuous silence in milliseconds that commits the remaining utterance tail and resets the rolling buffer.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 200,
+          "maximum": 5000,
+          "default": 600
+        },
+        "stream_max_utterance_secs": {
+          "description": "Streaming mode: maximum seconds in one rolling utterance buffer before forcing a clean commit & rotation.",
+          "type": "number",
+          "format": "double",
+          "default": 25.0
+        },
+        "stream_agreement_passes": {
+          "description": "Streaming mode: how many consecutive inference passes must agree on a prefix word before committing it (`2` = LocalAgreement-2).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1,
+          "maximum": 4,
+          "default": 2
+        },
+        "stream_holdback_words": {
+          "description": "Streaming mode: trailing words held back during mid-utterance commits so the currently-spoken word is never typed prematurely.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 1
+        },
         "early_pause_seconds": {
-          "description": "Seconds before allowing early pause cuts when the STT worker is idle.",
+          "description": "Adaptive mode: seconds before allowing early pause cuts when the STT worker is idle.",
           "type": "number",
           "format": "double",
           "default": 3.0
         },
         "min_chunk_seconds": {
-          "description": "Target minimum seconds before feeding the idle STT worker (enters grace window).",
+          "description": "Adaptive mode: target minimum seconds before feeding the idle STT worker.",
           "type": "number",
           "format": "double",
           "default": 5.0
         },
         "grace_window_seconds": {
-          "description": "Extra seconds after `min_chunk_seconds` to wait for a pause or amplitude dip before forcing a cut.",
+          "description": "Adaptive mode: extra seconds after `min_chunk_seconds` to wait for a pause before forcing a cut.",
           "type": "number",
           "format": "double",
           "default": 1.5
         },
         "short_pause_ms": {
-          "description": "Brief silence duration in milliseconds needed to trigger an early pause cut.",
+          "description": "Adaptive mode: brief silence duration in milliseconds needed to trigger an early pause cut.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 250
         },
+        "enable_dip_split": {
+          "description": "Adaptive mode: allow cutting on intra-speech amplitude dips (`dip_rms_ratio`).\nDisabled by default (`false`) because single-frame dips can slice compound words in half.",
+          "type": "boolean",
+          "default": false
+        },
         "dip_rms_ratio": {
-          "description": "Fraction of rolling speech RMS EMA below which an inter-word energy dip triggers a `dip_split` (`0.0..=1.0`).",
+          "description": "Adaptive mode: fraction of rolling speech RMS EMA below which an energy dip triggers `dip_split` (`0.0..=1.0`).",
           "type": "number",
           "format": "double",
           "minimum": 0.0,
@@ -490,13 +579,13 @@
           "default": 0.3
         },
         "soft_chunk_seconds": {
-          "description": "Seconds before pause-splitting while the STT worker is busy, or ceiling for pure-silence batches.",
+          "description": "Batch & Adaptive modes: seconds before pause-splitting (`30.0`s default) or pure-silence ceiling.",
           "type": "number",
           "format": "double",
           "default": 30.0
         },
         "hard_chunk_seconds": {
-          "description": "Maximum seconds per batch before forcing a split (`max_length` OOM/latency cap).",
+          "description": "Batch & Adaptive modes: maximum seconds per batch before forcing a split (`60.0`s OOM/latency cap).",
           "type": "number",
           "format": "double",
           "default": 60.0
@@ -508,26 +597,46 @@
           "default": 150.0
         },
         "silence_split_ms": {
-          "description": "Continuous silence duration in milliseconds required for a busy-backlog pause split.",
+          "description": "Continuous silence duration in milliseconds required for a batch/backlog pause split.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 400
         },
         "silence_skip": {
-          "description": "Skip calling the STT engine on pure-silence batches (prevents Whisper hallucinations like `\"Thank you.\"`).",
+          "description": "Skip calling the STT engine on pure-silence batches (prevents Whisper hallucinations).",
           "type": "boolean",
           "default": true
         }
       },
       "additionalProperties": false
     },
+    "ChunkingMode": {
+      "description": "Strategy for turning continuous microphone audio into transcribed output.",
+      "oneOf": [
+        {
+          "description": "True low-latency streaming via LocalAgreement-2: re-transcribes the active rolling utterance\nevery `stream_step_ms`, committing words incrementally (1–4 words at a time) once consecutive\npasses agree, with zero mid-word cuts. Works best with fast ONNX engines (Parakeet / Moonshine).",
+          "type": "string",
+          "const": "stream"
+        },
+        {
+          "description": "Clean 30s–60s batching: never cuts early at 5–10s; splits only on genuine silence after\n`soft_chunk_seconds` (30s), at `hard_chunk_seconds` (60s), or when you stop the turn.\nIdeal for maximum Whisper accuracy with full sentence context.",
+          "type": "string",
+          "const": "batch"
+        },
+        {
+          "description": "Demand-driven adaptive chunking (v2.1): splits on genuine silence pauses once the worker is idle.",
+          "type": "string",
+          "const": "adaptive"
+        }
+      ]
+    },
     "OutputConfig": {
       "description": "Text injection (`wtype` etc.) and clipboard configuration.",
       "type": "object",
       "properties": {
         "type_text": {
-          "description": "Enable live typing of each transcribed batch into the active window.",
+          "description": "Enable live typing of each transcribed phrase/batch into the active window.",
           "type": "boolean",
           "default": true
         },
@@ -537,11 +646,11 @@
           "default": "wtype"
         },
         "wtype_delay_ms": {
-          "description": "Inter-keystroke delay in milliseconds passed to `wtype -d <ms>` or `ydotool --key-delay <ms>`.\nIncrease (e.g. `5`–`15`) if Electron/Chromium/XWayland apps drop characters.",
+          "description": "Inter-keystroke delay in milliseconds passed to `wtype -d <ms>` or `ydotool --key-delay <ms>`.\nDefault `6` gives a smooth live-typing glide and prevents Electron/Chromium/XWayland dropped keys (`0` = instant).",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
-          "default": 0
+          "default": 6
         },
         "wtype_extra_args": {
           "description": "Additional raw CLI arguments inserted before `--` when invoking the typing backend.",
@@ -559,7 +668,7 @@
           "default": 10
         },
         "prepend_space_between_chunks": {
-          "description": "Insert a leading space before batches #2+ so streamed chunks do not run together.",
+          "description": "Insert a leading space before subsequent streamed phrases/batches so words do not run together.",
           "type": "boolean",
           "default": true
         },

@@ -1,25 +1,29 @@
-//! Unified CLI entrypoint for `voice-input` (standalone Phase 1 CLI, Phase 2 daemon & fast IPC client,
-//! crash recovery, configuration/schema tools, Hyprland keybind generator, and model downloader).
+//! Unified CLI entrypoint for `voice-input` (standalone CLI, Phase 2 daemon & fast IPC client,
+//! crash recovery, hardware benchmark, config/schema tools, Hyprland snippets, and model downloader).
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use voice_input::config::{
-    Config, EngineBackend, FocusGuardMode, expand_tilde,
+    ChunkingMode, Config, EngineBackend, FocusGuardMode, expand_tilde,
 };
 use voice_input::daemon::{run_daemon, send_client_command};
-use voice_input::download::{download_whisper_preset, list_presets};
-use voice_input::engine::build_engine;
+use voice_input::download::{download_model_preset, list_presets};
+use voice_input::engine::{TranscribeInput, build_engine, load_wav_pcm_f32};
 use voice_input::output::{SystemOutputBackend, generate_hyprland_snippets};
 use voice_input::pipeline::VoiceInputPipeline;
-use voice_input::recorder::CaptureController;
+use voice_input::recorder::{
+    CaptureController, StreamingWavWriter, resolve_and_check_audio_backend,
+};
 use voice_input::recovery::{find_orphaned_batches, recover_orphaned_batches};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -44,6 +48,23 @@ impl From<CliEngineBackend> for EngineBackend {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliChunkingMode {
+    Stream,
+    Batch,
+    Adaptive,
+}
+
+impl From<CliChunkingMode> for ChunkingMode {
+    fn from(v: CliChunkingMode) -> Self {
+        match v {
+            CliChunkingMode::Stream => Self::Stream,
+            CliChunkingMode::Batch => Self::Batch,
+            CliChunkingMode::Adaptive => Self::Adaptive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliFocusGuardMode {
     Latch,
     PerBatch,
@@ -60,12 +81,16 @@ impl From<CliFocusGuardMode> for FocusGuardMode {
     }
 }
 
-/// CLI overrides applicable to standalone `run` and `daemon` modes (preserve full v2 flag parity).
+/// CLI overrides applicable to standalone `run`, `daemon`, and `benchmark` modes.
 #[derive(Debug, Args, Default, Clone)]
 struct RuntimeOverrides {
     /// Path to TOML config file (defaults to ~/.config/voice-input/config.toml if present).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+
+    /// Override chunking/streaming mode (stream, batch, adaptive).
+    #[arg(long, value_enum)]
+    mode: Option<CliChunkingMode>,
 
     /// Override STT engine backend (whisper, parakeet, moonshine, sensevoice, command).
     #[arg(long, value_enum)]
@@ -79,19 +104,19 @@ struct RuntimeOverrides {
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
-    /// Seconds before allowing early pause cuts while STT worker is idle.
+    /// Seconds before allowing early pause cuts while STT worker is idle (adaptive mode).
     #[arg(long)]
     early_pause: Option<f64>,
 
-    /// Minimum seconds before cutting and feeding the idle STT worker.
+    /// Minimum seconds before cutting and feeding the idle STT worker (adaptive mode).
     #[arg(long)]
     min_chunk: Option<f64>,
 
-    /// Extra seconds to wait for a pause/energy dip before forcing a worker-ready cut.
+    /// Extra seconds to wait for a pause before forcing a worker-ready cut (adaptive mode).
     #[arg(long)]
     grace_window: Option<f64>,
 
-    /// Seconds before pause split when worker is busy or pure-silence ceiling.
+    /// Seconds before pause split in batch mode or pure-silence ceiling.
     #[arg(long)]
     soft_limit: Option<f64>,
 
@@ -107,7 +132,7 @@ struct RuntimeOverrides {
     #[arg(long)]
     no_silence_skip: bool,
 
-    /// Whisper beam size (1 = fastest greedy, 2 = balanced default).
+    /// Whisper beam size (1 = fastest greedy, 5 = max accuracy in batch mode).
     #[arg(long)]
     beam_size: Option<u32>,
 
@@ -118,6 +143,10 @@ struct RuntimeOverrides {
     /// Force CPU-only mode even if compiled with Vulkan/CUDA.
     #[arg(long)]
     cpu_only: bool,
+
+    /// Enable GPU acceleration (Vulkan/CUDA) for Whisper if compiled with GPU feature.
+    #[arg(long)]
+    use_gpu: bool,
 
     /// Override daemon idle model offload timeout in seconds (0 = never unload).
     #[arg(long)]
@@ -150,6 +179,9 @@ struct RuntimeOverrides {
 
 impl RuntimeOverrides {
     fn apply(&self, cfg: &mut Config) -> Result<()> {
+        if let Some(mode) = self.mode {
+            cfg.chunking.mode = mode.into();
+        }
         if let Some(eng) = self.engine {
             cfg.engine.backend = eng.into();
         }
@@ -185,6 +217,9 @@ impl RuntimeOverrides {
         }
         if let Some(lang) = &self.language {
             cfg.engine.language = Some(lang.clone());
+        }
+        if self.use_gpu {
+            cfg.engine.use_gpu = true;
         }
         if self.cpu_only {
             cfg.engine.use_gpu = false;
@@ -253,6 +288,15 @@ enum Commands {
     Quit,
     /// Recover orphaned WAV batches left behind by crashes (e.g. kill -9).
     Recover,
+    /// Benchmark transcription speed (RTF) and transcript quality on a WAV file or short mic recording.
+    Benchmark {
+        /// Path to an existing 16kHz mono 16-bit WAV file (if omitted, records from your mic).
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Recording duration in seconds when `--wav` is not provided (default: 5).
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+    },
     /// Manage configuration files and generate the JSON Schema.
     Config {
         #[command(subcommand)]
@@ -264,12 +308,12 @@ enum Commands {
         #[arg(long, default_value = "~/.local/bin/voice-input")]
         binary: String,
     },
-    /// Download a quantized GGML Whisper model preset or list available models.
+    /// Download an ONNX (parakeet-tdt-int8, moonshine-base, sensevoice-int8) or Whisper GGML model preset.
     DownloadModel {
-        /// Preset name (default: small-q8_0).
-        #[arg(default_value = "small-q8_0")]
+        /// Preset name (default: parakeet-tdt-int8).
+        #[arg(default_value = "parakeet-tdt-int8")]
         preset: String,
-        /// List available presets and ONNX instructions.
+        /// List available presets.
         #[arg(long)]
         list: bool,
         /// Destination models directory (default: ~/.local/share/voice-input/models).
@@ -309,6 +353,126 @@ fn init_tracing(level: &str) {
         .try_init();
 }
 
+fn record_benchmark_wav(cfg: &Config, seconds: u64, out_wav: &Path) -> Result<()> {
+    let cmd = resolve_and_check_audio_backend(&cfg.audio)?;
+    println!("Recording {seconds}s benchmark clip from default mic... Speak clearly now!");
+    let mut child = Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to spawn {}", cmd.program.display()))?;
+
+    let mut stdout = child.stdout.take().context("Missing stdout pipe")?;
+    let mut writer =
+        StreamingWavWriter::create(out_wav, cfg.audio.sample_rate, cfg.audio.channels, 2)?;
+    let target_bytes = cfg.audio.bytes_per_second() * seconds as usize;
+    let mut read_buf = vec![0u8; cfg.audio.bytes_per_read()];
+    let mut total = 0usize;
+
+    while total < target_bytes {
+        let to_read = read_buf.len().min(target_bytes - total);
+        let n = stdout.read(&mut read_buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        writer.write(&read_buf[..n])?;
+        total += n;
+    }
+    writer.close()?;
+    let _ = child.kill();
+    let _ = child.wait();
+    println!("Recorded {:.2}s to {}\n", writer.duration_s(), out_wav.display());
+    Ok(())
+}
+
+fn run_benchmark(base_cfg: Config, wav_opt: Option<PathBuf>, seconds: u64) -> Result<()> {
+    let (wav_path, cleanup_tmp) = match wav_opt {
+        Some(p) => (expand_tilde(&p), false),
+        None => {
+            let tmp = std::env::temp_dir().join("voice-input-benchmark.wav");
+            record_benchmark_wav(&base_cfg, seconds, &tmp)?;
+            (tmp, true)
+        }
+    };
+
+    let samples = load_wav_pcm_f32(&wav_path, base_cfg.audio.sample_rate)?;
+    let audio_s = samples.len() as f64 / base_cfg.audio.sample_rate as f64;
+    println!(
+        "Benchmarking {:.2}s clip ({} samples @ {} Hz)\n",
+        audio_s,
+        samples.len(),
+        base_cfg.audio.sample_rate
+    );
+
+    let mut variants: Vec<(String, Config)> = Vec::new();
+    if base_cfg.engine.backend == EngineBackend::Whisper {
+        let mut cpu_g = base_cfg.clone();
+        cpu_g.engine.use_gpu = false;
+        cpu_g.engine.flash_attention = false;
+        cpu_g.engine.beam_size = 1;
+        variants.push(("whisper CPU (beam=1)".to_string(), cpu_g));
+
+        let mut cpu_b5 = base_cfg.clone();
+        cpu_b5.engine.use_gpu = false;
+        cpu_b5.engine.flash_attention = false;
+        cpu_b5.engine.beam_size = 5;
+        variants.push(("whisper CPU (beam=5)".to_string(), cpu_b5));
+
+        if cfg!(any(
+            feature = "vulkan",
+            feature = "cuda",
+            feature = "hipblas",
+            feature = "intel-sycl"
+        )) {
+            let mut gpu_no_fa = base_cfg.clone();
+            gpu_no_fa.engine.use_gpu = true;
+            gpu_no_fa.engine.flash_attention = false;
+            gpu_no_fa.engine.beam_size = 1;
+            variants.push(("whisper GPU (flash_attn=false, beam=1)".to_string(), gpu_no_fa));
+
+            let mut gpu_fa = base_cfg.clone();
+            gpu_fa.engine.use_gpu = true;
+            gpu_fa.engine.flash_attention = true;
+            gpu_fa.engine.beam_size = 1;
+            variants.push(("whisper GPU (flash_attn=true, beam=1)".to_string(), gpu_fa));
+        }
+    } else {
+        variants.push((
+            format!("{} ({})", base_cfg.engine.backend_label(), base_cfg.engine.model_path.display()),
+            base_cfg.clone(),
+        ));
+    }
+
+    for (label, cfg) in variants {
+        let engine = build_engine(&cfg)?;
+        let t_load = Instant::now();
+        engine.load()?;
+        let load_ms = t_load.elapsed().as_millis();
+
+        let t_stt = Instant::now();
+        let text = engine.transcribe(TranscribeInput {
+            wav_path: &wav_path,
+            samples_f32: Some(&samples),
+            initial_prompt: None,
+        })?;
+        let stt_s = t_stt.elapsed().as_secs_f64();
+        let rtf = if audio_s > 0.0 { stt_s / audio_s } else { 0.0 };
+        engine.unload();
+
+        println!(
+            "  {:<40} load={:>5}ms  stt={:>5.2}s  RTF={:>5.2}x\n    -> \"{}\"\n",
+            label, load_ms, stt_s, rtf, text
+        );
+    }
+
+    if cleanup_tmp {
+        let _ = fs::remove_file(&wav_path);
+    }
+    Ok(())
+}
+
 fn run_standalone(config: Config) -> Result<()> {
     let orphans = find_orphaned_batches(&config.sessions_dir());
     if !orphans.is_empty() {
@@ -323,8 +487,6 @@ fn run_standalone(config: Config) -> Result<()> {
     let controller = CaptureController::new();
     let pipeline = VoiceInputPipeline::new(config, engine).with_controller(controller.clone());
 
-    // Install Ctrl+C / SIGTERM double-tap handler matching v2 behavior:
-    // 1st signal stops capture & drains queue; 2nd signal aborts immediately preserving WAVs.
     let stop_count = Arc::new(AtomicUsize::new(0));
     let ctrl_sig = controller.clone();
     let count_sig = stop_count.clone();
@@ -386,7 +548,7 @@ fn main() -> ExitCode {
 fn real_main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Fast path for IPC client subcommands: avoid heavy initialization or tokio startup (~1-2ms).
+    // Fast path for IPC client subcommands (~1-4ms total runtime).
     if let Some(ref cmd) = cli.command {
         let ipc_cmd = match cmd {
             Commands::Toggle => Some("toggle"),
@@ -406,7 +568,6 @@ fn real_main() -> Result<()> {
         }
     }
 
-    // Handle `config` subcommands before running anything heavy.
     if let Some(Commands::Config { action }) = cli.command {
         match action {
             ConfigAction::Path => {
@@ -504,6 +665,7 @@ fn real_main() -> Result<()> {
             recover_orphaned_batches(&config, engine, Arc::new(SystemOutputBackend), None)?;
             Ok(())
         }
+        Commands::Benchmark { wav, seconds } => run_benchmark(config, wav, seconds),
         Commands::Daemon => {
             let engine = build_engine(&config)?;
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -525,8 +687,8 @@ fn real_main() -> Result<()> {
             }
             let dest = dir
                 .map(|p| expand_tilde(&p))
-                .unwrap_or_else(|| expand_tilde(std::path::Path::new("~/.local/share/voice-input/models")));
-            download_whisper_preset(&preset, &dest)?;
+                .unwrap_or_else(|| expand_tilde(Path::new("~/.local/share/voice-input/models")));
+            download_model_preset(&preset, &dest)?;
             Ok(())
         }
         Commands::Toggle

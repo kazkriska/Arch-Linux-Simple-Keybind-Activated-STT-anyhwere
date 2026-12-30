@@ -6,7 +6,7 @@ description = "Fast, low-memory local STT engine & daemon for Arch Linux + Hyprl
 readme = "README.md"
 
 [features]
-default = ["whisper"]
+default = ["whisper", "onnx"]
 # Core local Whisper engine (whisper.cpp via whisper-rs)
 whisper = ["dep:whisper-rs", "whisper-rs/tracing_backend"]
 # GPU / BLAS acceleration for whisper.cpp (recommended on Intel/AMD/NVIDIA laptops: --features vulkan)

@@ -375,7 +375,7 @@ impl CaptureController {
         }
     }
 
-    fn set_child_pid(&self, pid: Option<u32>) {
+    pub(crate) fn set_child_pid(&self, pid: Option<u32>) {
         *self.child_pid.lock().unwrap() = pid;
     }
 }
@@ -490,6 +490,7 @@ impl<'a> AudioChunker<'a> {
         let mut last_sync_at = Instant::now();
         let mut last_elapsed_shown: Option<u64> = None;
         let mut silence_ms = 0.0_f64;
+        let mut speech_ms = 0.0_f64;
         let mut peak_rms = 0.0_f64;
         let mut has_speech = false;
         let mut speech_rms_ema = 0.0_f64;
@@ -545,6 +546,7 @@ impl<'a> AudioChunker<'a> {
                     last_sync_at = Instant::now();
                     last_elapsed_shown = None;
                     silence_ms = 0.0;
+                    speech_ms = 0.0;
                     peak_rms = 0.0;
                     has_speech = false;
                     speech_rms_ema = 0.0;
@@ -584,7 +586,10 @@ impl<'a> AudioChunker<'a> {
                     silence_ms += chunk_ms;
                 } else {
                     silence_ms = 0.0;
-                    has_speech = true;
+                    speech_ms += chunk_ms;
+                    if speech_ms >= c.min_speech_ms as f64 - EPS {
+                        has_speech = true;
+                    }
                     speech_rms_ema = if speech_rms_ema == 0.0 {
                         rms
                     } else {
@@ -601,6 +606,7 @@ impl<'a> AudioChunker<'a> {
                 }
 
                 let worker_free = !sink.is_busy();
+                let is_batch_mode = c.mode == crate::config::ChunkingMode::Batch;
                 let mut split_reason: Option<SplitReason> = None;
 
                 if elapsed >= c.hard_chunk_seconds - EPS {
@@ -611,7 +617,7 @@ impl<'a> AudioChunker<'a> {
                     });
                 } else if c.silence_skip && !has_speech && elapsed >= c.soft_chunk_seconds - EPS {
                     split_reason = Some(SplitReason::Silence);
-                } else if worker_free && (has_speech || !c.silence_skip) {
+                } else if !is_batch_mode && worker_free && (has_speech || !c.silence_skip) {
                     if elapsed >= c.early_pause_seconds - EPS
                         && elapsed < c.min_chunk_seconds - EPS
                         && silence_ms >= c.short_pause_ms as f64 - EPS
@@ -620,7 +626,9 @@ impl<'a> AudioChunker<'a> {
                     } else if elapsed >= c.min_chunk_seconds - EPS {
                         let grace_start = *grace_started_at.get_or_insert(elapsed);
                         let is_dip = is_silent_frame
-                            || (speech_rms_ema > 0.0 && rms < c.dip_rms_ratio * speech_rms_ema);
+                            || (c.enable_dip_split
+                                && speech_rms_ema > 0.0
+                                && rms < c.dip_rms_ratio * speech_rms_ema);
                         if c.grace_window_seconds <= 0.0 {
                             split_reason = Some(SplitReason::WorkerReady);
                         } else if is_dip {
@@ -661,6 +669,7 @@ impl<'a> AudioChunker<'a> {
                     );
                     batch_id += 1;
                     silence_ms = 0.0;
+                    speech_ms = 0.0;
                     peak_rms = 0.0;
                     has_speech = false;
                     speech_rms_ema = 0.0;
@@ -749,7 +758,7 @@ impl<'a> AudioChunker<'a> {
     }
 }
 
-fn terminate_child(child: &mut Child) {
+pub(crate) fn terminate_child(child: &mut Child) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }

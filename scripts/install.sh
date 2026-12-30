@@ -4,14 +4,15 @@ set -euo pipefail
 # Arch Linux installer for voice-input v2 (Rust)
 #
 # Usage:
-#   ./scripts/install.sh                 # Default CPU build (whisper.cpp SIMD)
-#   ./scripts/install.sh --vulkan        # Intel iGPU / AMD / NVIDIA Vulkan GPU acceleration (RECOMMENDED on Intel laptops!)
-#   ./scripts/install.sh --onnx          # Include fast-CPU ONNX engines (Parakeet, Moonshine, SenseVoice)
-#   ./scripts/install.sh --vulkan --onnx # Both Vulkan Whisper + ONNX engines
-#   ./scripts/install.sh --model small-q5_1 --skip-download
+#   ./scripts/install.sh                           # Default: Whisper + ONNX (Parakeet/Moonshine/SenseVoice) CPU build
+#   ./scripts/install.sh --model parakeet-tdt-int8 # Download & recommend fast Intel-CPU Parakeet TDT ONNX (DEFAULT)
+#   ./scripts/install.sh --model moonshine-base    # Lightweight 123 MB English streaming ONNX model
+#   ./scripts/install.sh --model small-q8_0        # Multilingual GGML Whisper small model
+#   ./scripts/install.sh --vulkan                  # Add Vulkan GPU support for Whisper (discrete/newer GPUs)
+#   ./scripts/install.sh --skip-download           # Rebuild/reinstall binary only
 
 FEATURES=()
-MODEL_PRESET="small-q8_0"
+MODEL_PRESET="parakeet-tdt-int8"
 SKIP_DOWNLOAD=false
 SKIP_SYSTEMD=false
 
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --onnx)
-      FEATURES+=("onnx")
+      # ONNX is enabled by default now, accept flag for backward compatibility.
       shift
       ;;
     --model)
@@ -99,9 +100,9 @@ fi
 if [[ ${#FEATURES[@]} -gt 0 ]]; then
   JOINED=$(IFS=,; echo "${FEATURES[*]}")
   CARGO_ARGS+=(--features "$JOINED")
-  echo "==> Building voice-input (release, features: ${JOINED})..."
+  echo "==> Building voice-input (release, default whisper+onnx + ${JOINED})..."
 else
-  echo "==> Building voice-input (release, default CPU whisper)..."
+  echo "==> Building voice-input (release, default whisper+onnx CPU)..."
 fi
 
 cargo "${CARGO_ARGS[@]}"
@@ -113,6 +114,15 @@ echo "==> Installed binary to $HOME/.local/bin/voice-input"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/voice-input"
 if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
   "$HOME/.local/bin/voice-input" config init
+  if [[ "$MODEL_PRESET" == "parakeet-tdt-int8" ]]; then
+    sed -i 's|^backend = "whisper"|backend = "parakeet"|' "$CONFIG_DIR/config.toml"
+    sed -i 's|^model_path = .*|model_path = "~/.local/share/voice-input/models/parakeet-tdt-0.6b-v3-int8"|' "$CONFIG_DIR/config.toml"
+    echo "==> Configured default backend = parakeet (fast CPU streaming) in $CONFIG_DIR/config.toml"
+  elif [[ "$MODEL_PRESET" == "moonshine-base" ]]; then
+    sed -i 's|^backend = "whisper"|backend = "moonshine"|' "$CONFIG_DIR/config.toml"
+    sed -i 's|^model_path = .*|model_path = "~/.local/share/voice-input/models/moonshine-base"|' "$CONFIG_DIR/config.toml"
+    echo "==> Configured default backend = moonshine in $CONFIG_DIR/config.toml"
+  fi
 else
   mkdir -p "$CONFIG_DIR"
   "$HOME/.local/bin/voice-input" config schema --out "$CONFIG_DIR/config.schema.json"
@@ -120,12 +130,7 @@ else
 fi
 
 if [[ "$SKIP_DOWNLOAD" == "false" ]]; then
-  MODEL_FILE="$HOME/.local/share/voice-input/models/ggml-${MODEL_PRESET}.bin"
-  if [[ ! -f "$MODEL_FILE" ]]; then
-    "$HOME/.local/bin/voice-input" download-model "$MODEL_PRESET"
-  else
-    echo "==> Model already present: $MODEL_FILE"
-  fi
+  "$HOME/.local/bin/voice-input" download-model "$MODEL_PRESET"
 fi
 
 if [[ "$SKIP_SYSTEMD" == "false" ]] && command -v systemctl >/dev/null 2>&1; then
@@ -133,7 +138,8 @@ if [[ "$SKIP_SYSTEMD" == "false" ]] && command -v systemctl >/dev/null 2>&1; the
   install -m 644 systemd/voice-input.service "$HOME/.config/systemd/user/voice-input.service"
   systemctl --user daemon-reload
   systemctl --user enable --now voice-input.service || true
-  echo "==> Enabled systemd user service: voice-input.service"
+  systemctl --user restart voice-input.service || true
+  echo "==> Enabled & restarted systemd user service: voice-input.service"
 fi
 
 echo ""
@@ -141,3 +147,4 @@ echo "==> Hyprland keybind snippet (from your active config):"
 "$HOME/.local/bin/voice-input" hyprland-snippet
 echo ""
 echo "Done! Check daemon status & RAM with: voice-input status"
+echo "Benchmark engines on your laptop with: voice-input benchmark"

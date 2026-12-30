@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use voice_input::config::Config;
+use voice_input::config::{ChunkingMode, Config};
 use voice_input::logger::{LogSink, SessionLogger};
 use voice_input::recorder::{
     AudioChunker, BatchJob, BatchSink, CaptureController, SplitReason, StreamingWavWriter,
@@ -128,6 +128,7 @@ fn test_chunker_soft_pause_split_zero_dropped_bytes() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.5;
     cfg.chunking.min_chunk_seconds = 1.0;
     cfg.chunking.soft_chunk_seconds = 1.0;
@@ -171,6 +172,7 @@ fn test_chunker_hard_cap_continuous_speech_zero_dropped_bytes() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.3;
     cfg.chunking.min_chunk_seconds = 0.5;
     cfg.chunking.soft_chunk_seconds = 0.5;
@@ -207,6 +209,8 @@ fn test_chunker_demand_driven_worker_ready_and_dip_split() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
+    cfg.chunking.enable_dip_split = true;
     cfg.chunking.early_pause_seconds = 3.0;
     cfg.chunking.min_chunk_seconds = 5.0;
     cfg.chunking.grace_window_seconds = 1.5;
@@ -329,4 +333,62 @@ fn test_chunker_silence_does_not_spam_early_cuts() {
     assert!((sink2.jobs[0].duration_s - 4.0).abs() < 0.05);
     assert!(!sink2.jobs[0].has_speech);
     assert_eq!(sink2.jobs[1].split_reason, SplitReason::Stopped);
+}
+
+#[test]
+fn test_chunker_batch_mode_never_cuts_early_at_5s() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Batch;
+    cfg.chunking.early_pause_seconds = 3.0;
+    cfg.chunking.min_chunk_seconds = 5.0;
+    cfg.chunking.soft_chunk_seconds = 10.0;
+    cfg.chunking.hard_chunk_seconds = 20.0;
+    cfg.chunking.silence_split_ms = 400;
+    cfg.audio.flush_interval_s = 5.0;
+
+    // 7s speech with a 0.5s pause at 4s, worker completely idle -> MUST stay 1 single batch in Batch mode!
+    let mut pcm = make_tone(4.0, 4000, 16_000);
+    pcm.extend_from_slice(&make_silence(0.5, 16_000));
+    pcm.extend_from_slice(&make_tone(3.0, 4000, 16_000));
+
+    let (log, _) = make_test_logger(tmp.path(), "batch1", &cfg);
+    let mut sink = RecordingSink::new(false);
+    AudioChunker::new(&cfg, &log.session_dir, log.clone(), CaptureController::new())
+        .run_with_reader(Cursor::new(pcm.clone()), &mut sink)
+        .unwrap();
+
+    assert_eq!(sink.jobs.len(), 1);
+    assert_eq!(sink.jobs[0].split_reason, SplitReason::Stopped);
+    assert_eq!(read_wav_pcm(&sink.jobs[0].wav_path), pcm);
+}
+
+#[test]
+fn test_chunker_min_speech_ms_debounce_blocks_noise_spike() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Batch;
+    cfg.chunking.min_speech_ms = 300;
+    cfg.chunking.silence_rms_threshold = 150.0;
+    cfg.chunking.silence_skip = true;
+    cfg.audio.flush_interval_s = 5.0;
+
+    // 1.5s silence + single 100ms loud click/breath + 1.5s silence -> still treated as silence (has_speech=false)!
+    let mut pcm = make_silence(1.5, 16_000);
+    pcm.extend_from_slice(&make_tone(0.1, 3000, 16_000));
+    pcm.extend_from_slice(&make_silence(1.5, 16_000));
+
+    let (log, _) = make_test_logger(tmp.path(), "debounce1", &cfg);
+    let mut sink = RecordingSink::new(false);
+    AudioChunker::new(&cfg, &log.session_dir, log.clone(), CaptureController::new())
+        .run_with_reader(Cursor::new(pcm), &mut sink)
+        .unwrap();
+
+    assert_eq!(sink.jobs.len(), 1);
+    assert!(
+        !sink.jobs[0].has_speech,
+        "100ms spike must not satisfy min_speech_ms=300"
+    );
 }

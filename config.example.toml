@@ -12,68 +12,76 @@
 
 [engine]
 # Pluggable STT backend:
-#   "whisper"    - whisper.cpp via whisper-rs (GGML models; CPU SIMD + Vulkan/CUDA/OpenBLAS/SYCL)
-#   "parakeet"   - NVIDIA Parakeet TDT ONNX (requires `--features onnx`; ultra-fast on CPU)
-#   "moonshine"  - Useful Sensors Moonshine ONNX (requires `--features onnx`; lightweight CPU)
-#   "sensevoice" - FunAudioLLM SenseVoice ONNX (requires `--features onnx`; fast multilingual CPU)
+#   "parakeet"   - RECOMMENDED for Intel CPU live streaming: NVIDIA Parakeet TDT ONNX
+#                  (~0.15-0.4s per pass on Intel AVX2/AVX-512, high English accuracy & punctuation)
+#   "moonshine"  - Lightweight English ONNX model built for variable-length streaming (~123 MB)
+#   "sensevoice" - Fast multilingual ONNX model (en/zh/ja/ko/yue)
+#   "whisper"    - whisper.cpp via whisper-rs (GGML models; best in `batch` 30-60s mode or for Hinglish)
 #   "command"    - External CLI binary/script configured under [engine.command]
 backend = "whisper"
 
-# Path to GGML model file (for "whisper") or ONNX model directory (for ONNX backends).
-# Run `voice-input download-model --list` to browse GGML presets.
+# Path to model file (for "whisper") or model directory (for ONNX backends).
+# Run `voice-input download-model --list` to browse presets:
+#   Parakeet : "~/.local/share/voice-input/models/parakeet-tdt-0.6b-v3-int8"
+#   Moonshine: "~/.local/share/voice-input/models/moonshine-base"
+#   Whisper  : "~/.local/share/voice-input/models/ggml-small-q8_0.bin"
 model_path = "~/.local/share/voice-input/models/ggml-small-q8_0.bin"
 
 # Language hint ("en", "hi", "auto", etc.).
-# Default "en" on multilingual Whisper models also handles Hinglish well.
 language = "en"
 
 # Translate non-English speech to English (Whisper only).
 translate_to_english = false
 
-# Decoding beam size:
-#   1 = fastest greedy decoding (~2x faster on CPU)
-#   2 = default v2 speed/accuracy balance
-#   5 = higher accuracy, slower on CPU
-beam_size = 2
+# Decoding beam size (Whisper):
+#   1 = fastest greedy decoding (recommended default)
+#   5 = maximum accuracy for long 30-60s `batch` mode
+beam_size = 1
 
-# Deterministic decoding temperature (0.0 prevents temperature-retry stalls).
+# Base decoding temperature (0.0 = deterministic first pass).
 temperature = 0.0
+
+# Temperature fallback increment when Whisper detects uncertain/garbled decodes (0.2 default).
+temperature_inc = 0.2
 
 # CPU inference threads (0 = auto-detect up to 8 cores, leaving PipeWire headroom).
 threads = 0
 
-# Enable GPU acceleration when built with `--features vulkan` (Intel iGPU / AMD / NVIDIA),
-# `--features cuda`, `--features hipblas`, or `--features intel-sycl`.
-# Automatically falls back to CPU if GPU init fails.
-use_gpu = true
+# Enable GPU acceleration for Whisper when built with `--features vulkan` / `--features cuda`.
+# Default `false` because modern Intel CPUs (AVX2/AVX-512) are often faster and cleaner than
+# older iGPU Vulkan; run `voice-input benchmark` to compare CPU vs. GPU on your laptop.
+use_gpu = false
 
-# GPU device index (0 = default adapter; useful on dual-GPU laptops).
+# GPU device index (0 = default adapter).
 gpu_device = 0
 
-# Flash attention in whisper.cpp (reduces memory usage and speeds up inference).
-flash_attention = true
+# Flash attention in whisper.cpp (default `false` to avoid Intel Vulkan FP16 precision artifacts).
+flash_attention = false
+
+# Whisper audio context override (0 = full 30s default; lower values e.g. 512 speed up short clips).
+audio_ctx = 0
 
 # Allow internal Whisper conditioning across segments when no explicit initial_prompt is passed.
 condition_on_previous_text = true
 
-# Number of trailing words from previous chunks passed as initial_prompt for continuity (0 disables).
-prompt_context_words = 20
+# Number of trailing words from prior batches passed as initial_prompt (0 = disabled, prevents prompt copying).
+prompt_context_words = 0
 
-# Optional permanent prompt prefix (e.g. technical jargon, names, or Hinglish vocabulary hints).
+# Optional permanent prompt prefix (e.g. technical jargon or names).
 # initial_prompt_prefix = "Hyprland PipeWire Wayland Arch Linux"
 
 # Suppress non-speech / hallucination tokens in Whisper.
 suppress_non_speech_tokens = true
 
 # Model offloading timeout in daemon mode (seconds):
-#   300 = automatically drop model from RAM after 5 min idle (~5 MB idle RSS; ~150-250ms warm reload)
+#   300 = automatically drop model from RAM after 5 min idle (~5 MB idle RSS)
 #   0   = keep model resident in RAM permanently
 idle_unload_secs = 300
 
 # Preload model immediately when `voice-input daemon` starts (false = lazy load on first turn).
 preload_on_daemon_start = false
 
-# ONNX-specific options (used when backend = "parakeet" | "moonshine" | "sensevoice")
+# ONNX-specific options
 parakeet_quantization = "int8" # "int8" | "fp32"
 moonshine_variant = "base"     # "tiny" | "base"
 
@@ -104,33 +112,52 @@ parecord_latency_ms = 40
 keep_wav_on_success = false
 
 [chunking]
-# Demand-driven v2.1 adaptive chunking thresholds:
+# Operating mode:
+#   "stream"   - True low-latency LocalAgreement-2 live streaming (commits 1-4 agreed words every ~1s,
+#                zero mid-word slicing; best paired with `parakeet` or `moonshine` ONNX)
+#   "batch"    - Clean 30s-60s batching (never cuts early at 5-10s; maximum Whisper accuracy)
+#   "adaptive" - Pause-driven worker cuts (v2.1 style, without mid-word dip splits by default)
+mode = "stream"
+
+# Sustained speech debounce: require >= 300ms above silence_rms_threshold before treating audio as speech.
+# Eliminates hallucinations like "for all of you." from brief background clicks/breaths.
+min_speech_ms = 300
+
+# Streaming mode (LocalAgreement-2) tuning:
+stream_step_ms = 1000
+stream_min_audio_ms = 800
+stream_pause_commit_ms = 600
+stream_max_utterance_secs = 25.0
+stream_agreement_passes = 2
+stream_holdback_words = 1
+
+# Adaptive mode tuning:
 early_pause_seconds = 3.0
 min_chunk_seconds = 5.0
 grace_window_seconds = 1.5
 short_pause_ms = 250
+enable_dip_split = false
 dip_rms_ratio = 0.30
 
-# Busy-backlog pause split, pure-silence ceiling, and hard OOM cap:
+# Batch & Adaptive mode limits:
 soft_chunk_seconds = 30.0
 hard_chunk_seconds = 60.0
 
 # Signed 16-bit PCM RMS threshold separating silence from speech (0..32768).
 silence_rms_threshold = 150.0
 silence_split_ms = 400
-
-# Skip STT inference on pure-silence chunks (prevents Whisper "Thank you." hallucinations).
 silence_skip = true
 
 [output]
-# Type each transcribed batch live into the focused Wayland window.
+# Type each transcribed phrase/batch live into the focused Wayland window.
 type_text = true
 
 # Typing tool: "wtype" | "ydotool" | "dotool" | "none"
 typing_backend = "wtype"
 
-# Inter-keystroke delay in ms (`wtype -d <ms>`). Raise to 5-15 if Chromium/Electron drops keys.
-wtype_delay_ms = 0
+# Inter-keystroke delay in ms (`wtype -d <ms>`).
+# Default `6` gives a smooth live-typing glide and prevents Chromium/Electron dropped keys (`0` = instant).
+wtype_delay_ms = 6
 
 # Extra CLI flags inserted before `--` for the typing backend.
 wtype_extra_args = []
@@ -145,13 +172,10 @@ copy_to_clipboard = true
 
 # Clipboard tool: "wl-copy" | "xclip" | "xsel" | "none"
 clipboard_backend = "wl-copy"
-
-# Also update clipboard incrementally after every batch (default false = turn end only).
 clipboard_copy_each_batch = false
 clipboard_timeout_secs = 5
 
 [hyprland]
-# Master switch for Hyprland active-window focus checking before typing.
 focus_guard = true
 
 # Focus guard mode:
@@ -160,38 +184,19 @@ focus_guard = true
 #   "off"       - Always type into whichever window currently has focus.
 focus_guard_mode = "latch"
 
-# Keybind shown in notifications and generated by `voice-input hyprland-snippet`.
 keybind = "SUPER + D"
-
-# Keybind style:
-#   "toggle" - Press once to start, press again to stop (`voice-input toggle`)
-#   "hold"   - Push-to-talk (`voice-input start` on press, `voice-input stop` on release)
-keybind_mode = "toggle"
-
+keybind_mode = "toggle" # "toggle" | "hold"
 hyprctl_timeout_secs = 2
 
 [daemon]
-# Unix domain socket path (defaults to $XDG_RUNTIME_DIR/voice-input.sock, fallback /tmp/voice-input.sock).
 # socket_path = "/run/user/1000/voice-input.sock"
-
-# Optional global turn ceiling in seconds (0 = unlimited; e.g. 300 = auto-stop after 5 min).
 max_turn_seconds = 0
-
-# Reject new `start` while a previous turn is still draining queued chunks.
 reject_start_while_draining = true
-
-# Automatically recover orphaned crash WAVs when the daemon boots.
 auto_recover_on_start = false
 
 [notifications]
 enabled = true
-
-# Notification transport:
-#   "dbus"     - Native D-Bus via zbus (0 subprocess forks, <1ms latency; works with dunst/mako/swaync)
-#   "dunstify" - External dunstify CLI fallback
-#   "none"     - Disable desktop notifications
-backend = "dbus"
-
+backend = "dbus" # "dbus" | "dunstify" | "none"
 app_name = "voice-input"
 icon = "audio-input-microphone"
 stack_tag = "voice-input"

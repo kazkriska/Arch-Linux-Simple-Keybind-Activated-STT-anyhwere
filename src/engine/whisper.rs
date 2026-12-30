@@ -179,7 +179,10 @@ impl TranscriptionEngine for WhisperCppEngine {
         let mut params = FullParams::new(strategy);
         params.set_n_threads(self.effective_threads());
         params.set_temperature(self.config.temperature);
-        params.set_temperature_inc(0.0);
+        params.set_temperature_inc(self.config.temperature_inc);
+        if self.config.audio_ctx > 0 {
+            params.set_audio_ctx(self.config.audio_ctx as i32);
+        }
         params.set_translate(self.config.translate_to_english);
         params.set_print_special(false);
         params.set_print_progress(false);

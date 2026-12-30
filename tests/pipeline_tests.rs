@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tempfile::TempDir;
-use voice_input::config::{Config, FocusGuardMode, OutputConfig};
+use voice_input::config::{ChunkingMode, Config, FocusGuardMode, OutputConfig};
 use voice_input::engine::{TranscribeInput, TranscriptionEngine, build_initial_prompt};
 use voice_input::logger::{BatchRecord, LogSink};
 use voice_input::output::{CopyOutcome, InjectOutcome, OutputBackend};
@@ -167,6 +167,7 @@ fn test_pipeline_queues_fifo_verifies_and_copies_full_turn() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.3;
     cfg.chunking.min_chunk_seconds = 0.4;
     cfg.chunking.grace_window_seconds = 0.0;
@@ -247,6 +248,7 @@ fn test_pipeline_preserves_wav_on_transcription_error() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.3;
     cfg.chunking.min_chunk_seconds = 0.4;
     cfg.chunking.grace_window_seconds = 0.0;
@@ -279,6 +281,7 @@ fn test_pipeline_skips_pure_silence_without_calling_engine() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.3;
     cfg.chunking.min_chunk_seconds = 0.5;
     cfg.chunking.soft_chunk_seconds = 2.0;
@@ -306,6 +309,7 @@ fn test_pipeline_focus_guard_latch_vs_per_batch() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = Config::default();
     cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Adaptive;
     cfg.chunking.early_pause_seconds = 0.3;
     cfg.chunking.min_chunk_seconds = 0.4;
     cfg.chunking.grace_window_seconds = 0.0;
