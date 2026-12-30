@@ -1,1 +1,8 @@
-sudo pacman -S --needed pipewire wtype wl-clipboard dunst socat python python-pip
+# Core runtime dependencies (Arch Linux)
+sudo pacman -S --needed pipewire wtype wl-clipboard dunst curl
+
+# Rust & whisper.cpp build dependencies
+sudo pacman -S --needed rustup cmake clang base-devel
+
+# Optional (RECOMMENDED on Intel laptops with integrated GPU for --features vulkan):
+sudo pacman -S --needed vulkan-intel vulkan-icd-loader shaderc vulkan-headers

@@ -1,68 +1,129 @@
-# Voice Input v2 (Arch Linux + Hyprland + HyDE)
+# Voice Input v2 — Rust Edition (Arch Linux + Hyprland + HyDE)
 
-Standalone local speech-to-text engine built on `faster-whisper` and PipeWire.
-Branch `version-2` is a clean rewrite of the v1 prototype (`main` and `debug` remain untouched).
+High-efficiency, low-memory local Speech-to-Text engine and background daemon written in Rust.
+Branch `version-2-rust` is a full Rust port of `version-2` (`v2.1` adaptive streaming + crash recovery) extended with:
 
-## Phase 1 Status: Base STT CLI Engine (v2.1 Streaming)
+- **Pluggable STT engines**:
+  - `whisper` (`whisper.cpp` via `whisper-rs`) with CPU SIMD and **Vulkan GPU acceleration** (ideal for **Intel integrated GPUs**, AMD, and NVIDIA via `--features vulkan`).
+  - `parakeet`, `moonshine`, `sensevoice` (fast CPU ONNX engines via `transcribe-rs` + ONNX Runtime, `--features onnx`).
+  - `command` (plug in any external CLI STT binary/script via `[engine.command]`).
+- **Low-memory daemon (`voice-input daemon`) & idle model offloading**:
+  - Drops idle RAM to **~4–10 MB RSS** automatically after `engine.idle_unload_secs` (default 5 min), reloading cleanly on the next turn.
+  - Ultra-fast (~1–2 ms) Unix-socket CLI (`voice-input toggle | start | stop | status | unload | quit`) with zero Python venv fragility.
+- **Native D-Bus live notifications (`zbus`)**:
+  - Persistent in-place `org.freedesktop.Notifications` overlay with live elapsed clock and end-of-turn preview (0 `dunstify` forks; works with `dunst`, `mako`, `swaync`).
+- **Full `version-2` streaming & crash-recovery parity**:
+  - Continuous PipeWire `pw-record --raw` capture (with `parecord` fallback) cached once at daemon boot.
+  - Demand-driven `v2.1` adaptive chunking (`early_pause`, `min_chunk`, `grace_window`, EMA amplitude dip detection, `30s`/`60s` backlog caps) + pure-silence skipping.
+  - Simultaneous in-memory `f32` buffering (zero disk re-read) + 1 s `fsync`ed RIFF/WAV streaming + verified `session.jsonl` read-back before WAV deletion + `voice-input recover`.
+- **Comprehensive TOML configuration & JSON Schema**:
+  - Automatically loads `~/.config/voice-input/config.toml` (or `$XDG_CONFIG_HOME/voice-input/config.toml`) when present.
+  - Ships with generated [`config.schema.json`](./config.schema.json) (Draft 2020-12) for full editor validation/autocomplete (`#:schema ./config.schema.json`) and [`config.example.toml`](./config.example.toml).
 
-- **System default audio input**: Captures one continuous 16 kHz mono s16 raw PCM stream from PipeWire (`pw-record --raw`, with `parecord` fallback). No hardcoded Bluetooth MACs or profile switching.
-- **Model load order**: Loads Whisper (`small`, CPU `int8`) before recording starts (`Loading model ....` → `Model Loaded! Listening.....`).
-- **Demand-driven adaptive streaming**:
-  - When the STT worker is idle and speech is present, cuts early on a brief pause between `3s–5s` (`--early-pause` / `--min-chunk`), or after `5s` waits up to `+1.5s` (`--grace-window`) for an inter-word energy dip before sealing.
-  - When the STT worker is busy, keeps recording seamlessly into the active batch and queues up to `30s+pause` / `60s` max (`--soft-limit` / `--hard-limit`) with zero dropped frames.
-- **Silence gate & Whisper tuning**: Skips Whisper on pure-silence batches (preventing `"You"` / `"Thank you."` hallucinations). Uses `temperature=0.0`, `beam_size=2` (`--beam-size`), and passes the last 20 words as `initial_prompt` (disabling `condition_on_previous_text` only when a cross-chunk prompt is supplied) to stop temperature-retry stalls.
-- **Timing telemetry & crash-proof storage**: Streams each batch to `~/.local/state/voice-input/sessions/<id>/batch_NNN.wav`, flushing RIFF/WAV headers and `fsync` every 1s. Records per-batch `rec`, `stt`, and real-time factor (`RTF`) metrics—as well as failures and skipped-silence events—in `session.jsonl` and `~/.local/state/voice-input/history.log`. Deletes a WAV only after `session.jsonl` read-back verification succeeds.
-- **Latched Hyprland focus guard & clipboard**: Injects each batch via `wtype --` into the starting window; if focus leaves that window mid-turn, `wtype` pauses for the rest of the turn so returning to press `Ctrl+C` never dumps only the final batch. Full concatenated turn text always copies via `wl-copy --` at turn end.
+---
 
-## Setup (Arch Linux)
+## Quick Setup (Arch Linux)
 
-1. Install system dependencies:
-   ```bash
-   sudo pacman -S --needed pipewire wtype wl-clipboard dunst socat python python-pip
-   ```
-2. Create a venv and install Phase 1:
-   ```bash
-   python -m venv ~/.local/share/voice-input/venv
-   source ~/.local/share/voice-input/venv/bin/activate
-   pip install -e .
-   ```
-3. Download the local Whisper `small` model (if not already present):
-   ```bash
-   pip install -U huggingface_hub
-   mkdir -p ~/.local/share/voice-input/models
-   huggingface-cli download Systran/faster-whisper-small \
-     --local-dir ~/.local/share/voice-input/models/small
-   ```
-
-## Usage (Phase 1 CLI)
+### 1. Install dependencies
 
 ```bash
-# Terminal debug mode (prints live logs + timings, copies full text to clipboard, skips wtype)
-voice-input --no-type
+# Core runtime + Rust build tools
+sudo pacman -S --needed pipewire wtype wl-clipboard dunst curl rustup cmake clang base-devel
 
-# Full live mode (types into the active Hyprland window + copies to clipboard)
-voice-input
-
-# Recover orphaned WAV batches left by a crash (e.g. kill -9)
-voice-input --recover
+# Recommended on Intel laptops with integrated GPU (enables Vulkan acceleration!)
+sudo pacman -S --needed vulkan-intel vulkan-icd-loader shaderc vulkan-headers
 ```
 
-Useful flags:
-- `--early-pause 3` / `--min-chunk 5` / `--grace-window 1.5`: Tune demand-driven adaptive cutting.
-- `--soft-limit 30` / `--hard-limit 60`: Tune busy-backlog pause split, silence ceiling, and hard cap.
-- `--silence-rms 150` / `--no-silence-skip`: Tune or disable pure-silence skipping.
-- `--beam-size 2`: Adjust Whisper CPU speed vs. accuracy trade-off.
-- `--no-focus-guard`, `--model-path`, `--state-dir`.
-
-Press `Ctrl+C` once to stop recording and finish transcribing queued batches. Press `Ctrl+C` twice to abort immediately (preserving unprocessed WAV files on disk).
-
-## Tests
+### 2. Build & install
 
 ```bash
-pytest -v
+# Recommended on Intel laptops with iGPU:
+./scripts/install.sh --vulkan
+
+# Include fast-CPU ONNX engines (Parakeet, Moonshine, SenseVoice) too:
+./scripts/install.sh --vulkan --onnx
+
+# Pure CPU-only build:
+./scripts/install.sh
 ```
 
-## Roadmap
+The installer compiles `--release`, installs `~/.local/bin/voice-input`, initializes `~/.config/voice-input/config.toml` + `config.schema.json`, downloads `ggml-small-q8_0.bin` (~264 MB), enables `voice-input.service`, and prints your Hyprland keybind snippet.
 
-- **Phase 2 (Next)**: Background daemon (`voice-inputd`) with warm model, systemd user service, and Hyprland/HyDE **`SUPER + D`** keybind.
-- **Phase 3**: Persistent `dunstify` notification overlay with live elapsed clock and end-of-turn summary preview.
+### 3. Add Hyprland / HyDE keybind
+
+Generate the snippet matching your `[hyprland]` config (`keybind` & `keybind_mode`):
+
+```bash
+voice-input hyprland-snippet
+```
+
+Default (`SUPER + D`, toggle mode) for HyDE `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.bind(
+	"SUPER + D",
+	hl.dsp.exec_cmd("~/.local/bin/voice-input toggle"),
+	{ description = "[Audio] toggle local voice-input STT" }
+)
+```
+
+Then run `hyprctl reload`.
+
+---
+
+## Configuration (`~/.config/voice-input/config.toml`)
+
+`voice-input` automatically loads `~/.config/voice-input/config.toml` (or `$XDG_CONFIG_HOME/voice-input/config.toml`) if present. Override only the fields you want—unspecified keys inherit safe defaults, and typos are rejected immediately.
+
+```bash
+voice-input config init      # Write default config.toml + config.schema.json into ~/.config/voice-input/
+voice-input config path      # Show active/default config file path
+voice-input config show      # Print effective merged config
+voice-input config validate  # Validate your config file
+voice-input config schema    # Emit full Draft 2020-12 JSON Schema
+```
+
+Key configurable areas (see [`config.example.toml`](./config.example.toml) and [`config.schema.json`](./config.schema.json)):
+
+- **`[engine]`**: `backend` (`whisper` | `parakeet` | `moonshine` | `sensevoice` | `command`), `model_path`, `language`, `beam_size`, `threads`, `use_gpu`, `flash_attention`, `idle_unload_secs`, `preload_on_daemon_start`, `prompt_context_words`, `initial_prompt_prefix`.
+- **`[audio]`**: `backend` (`auto` | `pw-record` | `parecord`), `target_device`, `sample_rate`, `flush_interval_s`, `keep_wav_on_success`.
+- **`[chunking]`**: `early_pause_seconds`, `min_chunk_seconds`, `grace_window_seconds`, `dip_rms_ratio`, `soft_chunk_seconds`, `hard_chunk_seconds`, `silence_rms_threshold`, `silence_skip`.
+- **`[output]`**: `type_text`, `typing_backend` (`wtype` | `ydotool` | `dotool` | `none`), `wtype_delay_ms`, `wtype_extra_args`, `prepend_space_between_chunks`, `trailing_space`, `copy_to_clipboard`, `clipboard_backend`, `clipboard_copy_each_batch`.
+- **`[hyprland]`**: `focus_guard`, `focus_guard_mode` (`latch` | `per_batch` | `off`), `keybind`, `keybind_mode` (`toggle` | `hold`).
+- **`[daemon]`**: `socket_path`, `max_turn_seconds`, `reject_start_while_draining`, `auto_recover_on_start`.
+- **`[notifications]`**: `enabled`, `backend` (`dbus` | `dunstify` | `none`), `show_elapsed_clock`, `clock_interval_ms`, `show_batch_updates`, `show_preview_on_done`, `done_timeout_ms`.
+- **`[storage]`**: `state_dir`, `verify_jsonl_before_delete`, `write_history_log`, `log_level`.
+
+---
+
+## CLI Usage
+
+```bash
+# Background daemon + fast client controls
+voice-input daemon
+voice-input toggle            # Start if idle, stop & drain if recording
+voice-input start             # Push-to-talk start
+voice-input stop              # Push-to-talk stop
+voice-input status            # JSON state, loaded model flag, live VmRSS (KiB)
+voice-input unload            # Manually offload model from RAM while idle
+voice-input quit              # Gracefully stop daemon
+
+# Standalone foreground mode (v2 Phase 1 workflow)
+voice-input --no-type         # Terminal debug mode (copies full text to clipboard)
+voice-input                   # Live foreground mode with Hyprland focus guard
+
+# Crash recovery & models
+voice-input recover           # Transcribe orphaned WAVs from crashes (also: --recover)
+voice-input download-model --list
+voice-input download-model small-q8_0
+```
+
+## Development & Tests
+
+```bash
+# Run all unit & integration tests
+cargo test
+
+# Verify ONNX backend compilation as well
+cargo check --features onnx
+```

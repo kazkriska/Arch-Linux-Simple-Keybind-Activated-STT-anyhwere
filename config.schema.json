@@ -1,0 +1,876 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Config",
+  "description": "Top-level configuration for `voice-input`.\n\nAutomatically loaded from `$XDG_CONFIG_HOME/voice-input/config.toml` or\n`~/.config/voice-input/config.toml` when present. All sections and fields\nhave sensible defaults so partial config files only need to override what\nyou want to change.",
+  "type": "object",
+  "properties": {
+    "engine": {
+      "description": "Speech-to-text engine selection, model path, decoding, GPU, and offloading settings.",
+      "$ref": "#/$defs/EngineConfig",
+      "default": {
+        "backend": "whisper",
+        "model_path": "~/.local/share/voice-input/models/ggml-small-q8_0.bin",
+        "language": "en",
+        "translate_to_english": false,
+        "beam_size": 2,
+        "temperature": 0.0,
+        "threads": 0,
+        "use_gpu": true,
+        "gpu_device": 0,
+        "flash_attention": true,
+        "condition_on_previous_text": true,
+        "prompt_context_words": 20,
+        "initial_prompt_prefix": null,
+        "suppress_non_speech_tokens": true,
+        "idle_unload_secs": 300,
+        "preload_on_daemon_start": false,
+        "parakeet_quantization": "int8",
+        "moonshine_variant": "base",
+        "command": {
+          "program": "whisper-cli",
+          "args": [
+            "-m",
+            "{model}",
+            "-f",
+            "{wav}",
+            "-l",
+            "{language}",
+            "--no-timestamps"
+          ],
+          "timeout_secs": 60
+        }
+      }
+    },
+    "audio": {
+      "description": "PipeWire/PulseAudio audio capture and WAV streaming settings.",
+      "$ref": "#/$defs/AudioConfig",
+      "default": {
+        "backend": "auto",
+        "target_device": null,
+        "sample_rate": 16000,
+        "channels": 1,
+        "chunk_read_ms": 100,
+        "flush_interval_s": 1.0,
+        "parecord_latency_ms": 40,
+        "keep_wav_on_success": false
+      }
+    },
+    "chunking": {
+      "description": "Demand-driven v2.1 adaptive chunking and silence gating thresholds.",
+      "$ref": "#/$defs/ChunkingConfig",
+      "default": {
+        "early_pause_seconds": 3.0,
+        "min_chunk_seconds": 5.0,
+        "grace_window_seconds": 1.5,
+        "short_pause_ms": 250,
+        "dip_rms_ratio": 0.3,
+        "soft_chunk_seconds": 30.0,
+        "hard_chunk_seconds": 60.0,
+        "silence_rms_threshold": 150.0,
+        "silence_split_ms": 400,
+        "silence_skip": true
+      }
+    },
+    "output": {
+      "description": "Wayland typing (`wtype`/`ydotool`/`dotool`) and clipboard (`wl-copy`) behavior.",
+      "$ref": "#/$defs/OutputConfig",
+      "default": {
+        "type_text": true,
+        "typing_backend": "wtype",
+        "wtype_delay_ms": 0,
+        "wtype_extra_args": [],
+        "typing_timeout_secs": 10,
+        "prepend_space_between_chunks": true,
+        "trailing_space": false,
+        "trim_whitespace": true,
+        "copy_to_clipboard": true,
+        "clipboard_backend": "wl-copy",
+        "clipboard_copy_each_batch": false,
+        "clipboard_timeout_secs": 5
+      }
+    },
+    "hyprland": {
+      "description": "Hyprland focus guard (latch vs. per-batch) and keybind generation settings.",
+      "$ref": "#/$defs/HyprlandConfig",
+      "default": {
+        "focus_guard": true,
+        "focus_guard_mode": "latch",
+        "keybind": "SUPER + D",
+        "keybind_mode": "toggle",
+        "hyprctl_timeout_secs": 2
+      }
+    },
+    "daemon": {
+      "description": "Background daemon (`voice-input daemon`) IPC socket and turn safety settings.",
+      "$ref": "#/$defs/DaemonConfig",
+      "default": {
+        "socket_path": "/tmp/voice-input.sock",
+        "max_turn_seconds": 0,
+        "reject_start_while_draining": true,
+        "auto_recover_on_start": false
+      }
+    },
+    "notifications": {
+      "description": "Native D-Bus / `dunstify` live overlay notifications.",
+      "$ref": "#/$defs/NotificationConfig",
+      "default": {
+        "enabled": true,
+        "backend": "dbus",
+        "app_name": "voice-input",
+        "icon": "audio-input-microphone",
+        "stack_tag": "voice-input",
+        "show_elapsed_clock": true,
+        "clock_interval_ms": 1000,
+        "show_batch_updates": true,
+        "show_preview_on_done": true,
+        "preview_max_chars": 120,
+        "done_timeout_ms": 3000,
+        "error_timeout_ms": 5000
+      }
+    },
+    "storage": {
+      "description": "Session WAV directory, verified JSONL logging, and history log settings.",
+      "$ref": "#/$defs/StorageConfig",
+      "default": {
+        "state_dir": "~/.local/state/voice-input",
+        "verify_jsonl_before_delete": true,
+        "write_history_log": true,
+        "remove_empty_session_dir": true,
+        "log_level": "info"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "EngineConfig": {
+      "description": "STT engine, decoding, hardware acceleration, and idle offloading configuration.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "Which STT backend to use (`whisper`, `parakeet`, `moonshine`, `sensevoice`, or `command`).",
+          "$ref": "#/$defs/EngineBackend",
+          "default": "whisper"
+        },
+        "model_path": {
+          "description": "Path to the model file (GGML `.bin` for `whisper`) or model directory (for ONNX engines).\nSupports `~` tilde expansion.",
+          "type": "string",
+          "default": "~/.local/share/voice-input/models/ggml-small-q8_0.bin"
+        },
+        "language": {
+          "description": "Language code for transcription (e.g. `\"en\"`, `\"hi\"`, `\"auto\"`).\nDefault `\"en\"` on multilingual Whisper models also handles Hinglish well.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "en"
+        },
+        "translate_to_english": {
+          "description": "Translate non-English speech to English (supported by Whisper).",
+          "type": "boolean",
+          "default": false
+        },
+        "beam_size": {
+          "description": "Decoding beam size (`1` = fastest greedy decoding, `2` = default speed/accuracy balance, `5` = max accuracy).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 2
+        },
+        "temperature": {
+          "description": "Decoding temperature (`0.0` = deterministic greedy/beam decoding, prevents retry stalls).",
+          "type": "number",
+          "format": "float",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.0
+        },
+        "threads": {
+          "description": "Number of CPU threads for inference (`0` = auto-detect sensible physical core count).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "use_gpu": {
+          "description": "Enable GPU acceleration when compiled with a GPU feature (`vulkan`, `cuda`, `hipblas`, `intel-sycl`).\nOn Intel laptops with integrated graphics, compile with `--features vulkan` and leave `true`.",
+          "type": "boolean",
+          "default": true
+        },
+        "gpu_device": {
+          "description": "GPU device index to use when `use_gpu = true` (default `0`).",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        },
+        "flash_attention": {
+          "description": "Enable flash attention in `whisper.cpp` (lower memory usage and faster inference).",
+          "type": "boolean",
+          "default": true
+        },
+        "condition_on_previous_text": {
+          "description": "Allow internal conditioning on previous Whisper segments when no cross-chunk `initial_prompt` is passed.",
+          "type": "boolean",
+          "default": true
+        },
+        "prompt_context_words": {
+          "description": "Number of trailing words from prior batches passed as `initial_prompt` for cross-chunk continuity (`0` disables).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 20
+        },
+        "initial_prompt_prefix": {
+          "description": "Optional static vocabulary/prompt prefix prepended before rolling chunk context (e.g. jargon, names, Hinglish cues).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "suppress_non_speech_tokens": {
+          "description": "Suppress non-speech / blank hallucination tokens in Whisper.",
+          "type": "boolean",
+          "default": true
+        },
+        "idle_unload_secs": {
+          "description": "Idle model offloading timeout in seconds for daemon mode (`300` = unload after 5 minutes idle to drop RAM to ~5 MB; `0` = never unload).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 300
+        },
+        "preload_on_daemon_start": {
+          "description": "Preload the STT model immediately when `voice-input daemon` starts instead of lazily on the first recording turn.",
+          "type": "boolean",
+          "default": false
+        },
+        "parakeet_quantization": {
+          "description": "Quantization precision when `backend = \"parakeet\"`.",
+          "$ref": "#/$defs/ParakeetQuantization",
+          "default": "int8"
+        },
+        "moonshine_variant": {
+          "description": "Model variant when `backend = \"moonshine\"`.",
+          "$ref": "#/$defs/MoonshineVariant",
+          "default": "base"
+        },
+        "command": {
+          "description": "External command configuration used when `backend = \"command\"`.",
+          "$ref": "#/$defs/CommandEngineConfig",
+          "default": {
+            "program": "whisper-cli",
+            "args": [
+              "-m",
+              "{model}",
+              "-f",
+              "{wav}",
+              "-l",
+              "{language}",
+              "--no-timestamps"
+            ],
+            "timeout_secs": 60
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineBackend": {
+      "description": "Supported transcription engine backends.",
+      "oneOf": [
+        {
+          "description": "Local `whisper.cpp` engine via `whisper-rs` (GGML models; supports CPU SIMD, Vulkan, CUDA, OpenBLAS, Intel SYCL).",
+          "type": "string",
+          "const": "whisper"
+        },
+        {
+          "description": "NVIDIA Parakeet TDT ONNX engine via `transcribe-rs` (requires `--features onnx`; ultra-fast on CPU).",
+          "type": "string",
+          "const": "parakeet"
+        },
+        {
+          "description": "Useful Sensors Moonshine ONNX engine via `transcribe-rs` (requires `--features onnx`; lightweight on CPU).",
+          "type": "string",
+          "const": "moonshine"
+        },
+        {
+          "description": "FunAudioLLM SenseVoice ONNX engine via `transcribe-rs` (requires `--features onnx`; fast multilingual CPU).",
+          "type": "string",
+          "const": "sensevoice"
+        },
+        {
+          "description": "External CLI command template (`[engine.command]`) for plugging in any custom STT binary or script.",
+          "type": "string",
+          "const": "command"
+        }
+      ]
+    },
+    "ParakeetQuantization": {
+      "description": "ONNX quantization mode for the Parakeet engine.",
+      "oneOf": [
+        {
+          "description": "8-bit integer quantized weights (recommended for CPU speed and memory).",
+          "type": "string",
+          "const": "int8"
+        },
+        {
+          "description": "Full 32-bit floating-point weights.",
+          "type": "string",
+          "const": "fp32"
+        }
+      ]
+    },
+    "MoonshineVariant": {
+      "description": "Model variant for the Moonshine ONNX engine.",
+      "oneOf": [
+        {
+          "description": "Smaller, faster Moonshine Tiny model.",
+          "type": "string",
+          "const": "tiny"
+        },
+        {
+          "description": "Higher-accuracy Moonshine Base model.",
+          "type": "string",
+          "const": "base"
+        }
+      ]
+    },
+    "CommandEngineConfig": {
+      "description": "External CLI command configuration when `engine.backend = \"command\"`.",
+      "type": "object",
+      "properties": {
+        "program": {
+          "description": "Executable name or absolute path (e.g. `\"whisper-cli\"` or `\"~/.local/bin/my-stt\"`).",
+          "type": "string",
+          "default": "whisper-cli"
+        },
+        "args": {
+          "description": "Arguments passed to `program`. Supports `{wav}`, `{language}`, and `{prompt}` placeholders.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "-m",
+            "{model}",
+            "-f",
+            "{wav}",
+            "-l",
+            "{language}",
+            "--no-timestamps"
+          ]
+        },
+        "timeout_secs": {
+          "description": "Maximum seconds to wait for the external command before terminating it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60
+        }
+      },
+      "additionalProperties": false
+    },
+    "AudioConfig": {
+      "description": "Audio capture & streaming WAV durability configuration.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "Capture tool selection (`auto`, `pw-record`, or `parecord`).",
+          "$ref": "#/$defs/AudioBackendKind",
+          "default": "auto"
+        },
+        "target_device": {
+          "description": "Optional target PipeWire node name/ID or PulseAudio source (`null` = system default input device).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sample_rate": {
+          "description": "Capture sample rate in Hz (Whisper/ONNX models expect `16000`).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 8000,
+          "maximum": 48000,
+          "default": 16000
+        },
+        "channels": {
+          "description": "Capture channel count (`1` = mono).",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 2,
+          "default": 1
+        },
+        "chunk_read_ms": {
+          "description": "PCM read block size in milliseconds used for RMS energy and adaptive cut evaluation.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 20,
+          "maximum": 1000,
+          "default": 100
+        },
+        "flush_interval_s": {
+          "description": "Interval in seconds between RIFF/WAV header patching and `fsync()` for `kill -9` crash safety.",
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "parecord_latency_ms": {
+          "description": "Requested latency in milliseconds when using the `parecord` fallback.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 40
+        },
+        "keep_wav_on_success": {
+          "description": "Keep batch WAV files on disk even after verified transcription (default `false` deletes after log verification).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "AudioBackendKind": {
+      "description": "PipeWire / PulseAudio capture backend selection.",
+      "oneOf": [
+        {
+          "description": "Auto-detect `pw-record --raw` first, falling back to `parecord`.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Force PipeWire `pw-record --raw`.",
+          "type": "string",
+          "const": "pw-record"
+        },
+        {
+          "description": "Force PulseAudio-compat `parecord --raw`.",
+          "type": "string",
+          "const": "parecord"
+        }
+      ]
+    },
+    "ChunkingConfig": {
+      "description": "Demand-driven adaptive chunking & silence gating settings (`v2.1` algorithm).",
+      "type": "object",
+      "properties": {
+        "early_pause_seconds": {
+          "description": "Seconds before allowing early pause cuts when the STT worker is idle.",
+          "type": "number",
+          "format": "double",
+          "default": 3.0
+        },
+        "min_chunk_seconds": {
+          "description": "Target minimum seconds before feeding the idle STT worker (enters grace window).",
+          "type": "number",
+          "format": "double",
+          "default": 5.0
+        },
+        "grace_window_seconds": {
+          "description": "Extra seconds after `min_chunk_seconds` to wait for a pause or amplitude dip before forcing a cut.",
+          "type": "number",
+          "format": "double",
+          "default": 1.5
+        },
+        "short_pause_ms": {
+          "description": "Brief silence duration in milliseconds needed to trigger an early pause cut.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 250
+        },
+        "dip_rms_ratio": {
+          "description": "Fraction of rolling speech RMS EMA below which an inter-word energy dip triggers a `dip_split` (`0.0..=1.0`).",
+          "type": "number",
+          "format": "double",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.3
+        },
+        "soft_chunk_seconds": {
+          "description": "Seconds before pause-splitting while the STT worker is busy, or ceiling for pure-silence batches.",
+          "type": "number",
+          "format": "double",
+          "default": 30.0
+        },
+        "hard_chunk_seconds": {
+          "description": "Maximum seconds per batch before forcing a split (`max_length` OOM/latency cap).",
+          "type": "number",
+          "format": "double",
+          "default": 60.0
+        },
+        "silence_rms_threshold": {
+          "description": "Signed 16-bit PCM RMS amplitude threshold separating silence from speech (`0..32768`, default `150.0`).",
+          "type": "number",
+          "format": "double",
+          "default": 150.0
+        },
+        "silence_split_ms": {
+          "description": "Continuous silence duration in milliseconds required for a busy-backlog pause split.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 400
+        },
+        "silence_skip": {
+          "description": "Skip calling the STT engine on pure-silence batches (prevents Whisper hallucinations like `\"Thank you.\"`).",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "OutputConfig": {
+      "description": "Text injection (`wtype` etc.) and clipboard configuration.",
+      "type": "object",
+      "properties": {
+        "type_text": {
+          "description": "Enable live typing of each transcribed batch into the active window.",
+          "type": "boolean",
+          "default": true
+        },
+        "typing_backend": {
+          "description": "Which typing tool to invoke (`wtype`, `ydotool`, `dotool`, or `none`).",
+          "$ref": "#/$defs/TypingBackend",
+          "default": "wtype"
+        },
+        "wtype_delay_ms": {
+          "description": "Inter-keystroke delay in milliseconds passed to `wtype -d <ms>` or `ydotool --key-delay <ms>`.\nIncrease (e.g. `5`–`15`) if Electron/Chromium/XWayland apps drop characters.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "wtype_extra_args": {
+          "description": "Additional raw CLI arguments inserted before `--` when invoking the typing backend.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "typing_timeout_secs": {
+          "description": "Timeout in seconds for each typing subprocess invocation.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10
+        },
+        "prepend_space_between_chunks": {
+          "description": "Insert a leading space before batches #2+ so streamed chunks do not run together.",
+          "type": "boolean",
+          "default": true
+        },
+        "trailing_space": {
+          "description": "Append a trailing space at the end of a typed chunk/turn.",
+          "type": "boolean",
+          "default": false
+        },
+        "trim_whitespace": {
+          "description": "Trim leading and trailing whitespace from each engine transcript.",
+          "type": "boolean",
+          "default": true
+        },
+        "copy_to_clipboard": {
+          "description": "Copy full concatenated turn text to the clipboard at the end of each turn.",
+          "type": "boolean",
+          "default": true
+        },
+        "clipboard_backend": {
+          "description": "Which clipboard tool to use (`wl-copy`, `xclip`, `xsel`, or `none`).",
+          "$ref": "#/$defs/ClipboardBackend",
+          "default": "wl-copy"
+        },
+        "clipboard_copy_each_batch": {
+          "description": "Also copy the cumulative turn transcript to the clipboard after every processed batch (not only at turn end).",
+          "type": "boolean",
+          "default": false
+        },
+        "clipboard_timeout_secs": {
+          "description": "Timeout in seconds for clipboard copy subprocess invocations.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5
+        }
+      },
+      "additionalProperties": false
+    },
+    "TypingBackend": {
+      "description": "Wayland/Linux text typing backend.",
+      "oneOf": [
+        {
+          "description": "Wayland virtual keyboard injector (`wtype`).",
+          "type": "string",
+          "const": "wtype"
+        },
+        {
+          "description": "Kernel uinput injector (`ydotool type`).",
+          "type": "string",
+          "const": "ydotool"
+        },
+        {
+          "description": "Stdin-driven uinput injector (`dotool`).",
+          "type": "string",
+          "const": "dotool"
+        },
+        {
+          "description": "Disable automatic typing completely (clipboard/logs only).",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "ClipboardBackend": {
+      "description": "Clipboard utility backend.",
+      "oneOf": [
+        {
+          "description": "Wayland clipboard (`wl-copy --`).",
+          "type": "string",
+          "const": "wl-copy"
+        },
+        {
+          "description": "X11 clipboard (`xclip -selection clipboard`).",
+          "type": "string",
+          "const": "xclip"
+        },
+        {
+          "description": "X11 clipboard (`xsel --clipboard --input`).",
+          "type": "string",
+          "const": "xsel"
+        },
+        {
+          "description": "Disable clipboard copying.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "HyprlandConfig": {
+      "description": "Hyprland & HyDE integration settings.",
+      "type": "object",
+      "properties": {
+        "focus_guard": {
+          "description": "Master switch for Hyprland active-window focus checking before typing.",
+          "type": "boolean",
+          "default": true
+        },
+        "focus_guard_mode": {
+          "description": "Focus guard behavior (`latch`, `per_batch`, or `off`).",
+          "$ref": "#/$defs/FocusGuardMode",
+          "default": "latch"
+        },
+        "keybind": {
+          "description": "Keybind combination displayed in notifications and emitted by `voice-input hyprland-snippet` (e.g. `\"SUPER + D\"` or `\"ALT + T\"`).",
+          "type": "string",
+          "default": "SUPER + D"
+        },
+        "keybind_mode": {
+          "description": "Whether the keybind toggles recording or uses press-and-hold push-to-talk.",
+          "$ref": "#/$defs/KeybindMode",
+          "default": "toggle"
+        },
+        "hyprctl_timeout_secs": {
+          "description": "Timeout in seconds when calling `hyprctl activewindow -j`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 2
+        }
+      },
+      "additionalProperties": false
+    },
+    "FocusGuardMode": {
+      "description": "How Hyprland window focus changes affect live typing during a recording turn.",
+      "oneOf": [
+        {
+          "description": "Latched guard (default): if active window changes once, pause typing for the entire remainder of the turn.\nPrevents returning to the terminal to stop recording from dumping only the last batch.",
+          "type": "string",
+          "const": "latch"
+        },
+        {
+          "description": "Per-batch guard: skip typing when focused on another window, but resume typing if focus returns to the starting window.",
+          "type": "string",
+          "const": "per_batch"
+        },
+        {
+          "description": "Disable focus checking and type into whichever window currently has focus.",
+          "type": "string",
+          "const": "off"
+        }
+      ]
+    },
+    "KeybindMode": {
+      "description": "How the Hyprland keybind controls recording in daemon mode.",
+      "oneOf": [
+        {
+          "description": "Press once to start recording, press again to stop and drain (`voice-input toggle`).",
+          "type": "string",
+          "const": "toggle"
+        },
+        {
+          "description": "Push-to-talk: hold keybind to record (`voice-input start`), release to stop (`voice-input stop`).",
+          "type": "string",
+          "const": "hold"
+        }
+      ]
+    },
+    "DaemonConfig": {
+      "description": "Background daemon (`voice-input daemon`) IPC & lifecycle settings.",
+      "type": "object",
+      "properties": {
+        "socket_path": {
+          "description": "Unix domain socket path used by daemon & client commands.\nDefaults to `$XDG_RUNTIME_DIR/voice-input.sock` (or `/tmp/voice-input.sock` if unset).",
+          "type": "string",
+          "default": "/tmp/voice-input.sock"
+        },
+        "max_turn_seconds": {
+          "description": "Optional global safety cap in seconds for an entire recording turn (`0` = unlimited).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "reject_start_while_draining": {
+          "description": "Reject new `start` commands while the previous turn is still draining queued batches.",
+          "type": "boolean",
+          "default": true
+        },
+        "auto_recover_on_start": {
+          "description": "Automatically transcribe orphaned crash WAV batches when the daemon starts.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "NotificationConfig": {
+      "description": "Live overlay notification settings (Phase 3).",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable desktop notifications during daemon turns.",
+          "type": "boolean",
+          "default": true
+        },
+        "backend": {
+          "description": "Transport backend (`dbus`, `dunstify`, or `none`).",
+          "$ref": "#/$defs/NotificationBackend",
+          "default": "dbus"
+        },
+        "app_name": {
+          "description": "Application name shown by the notification daemon.",
+          "type": "string",
+          "default": "voice-input"
+        },
+        "icon": {
+          "description": "Icon name or path (e.g. `\"audio-input-microphone\"`).",
+          "type": "string",
+          "default": "audio-input-microphone"
+        },
+        "stack_tag": {
+          "description": "Stack tag hint (`x-dunst-stack-tag`) so updates replace in-place cleanly.",
+          "type": "string",
+          "default": "voice-input"
+        },
+        "show_elapsed_clock": {
+          "description": "Show a live elapsed recording clock in the persistent notification.",
+          "type": "boolean",
+          "default": true
+        },
+        "clock_interval_ms": {
+          "description": "Refresh interval in milliseconds for the live elapsed clock.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 250,
+          "maximum": 10000,
+          "default": 1000
+        },
+        "show_batch_updates": {
+          "description": "Update notification text as individual chunks finish transcribing mid-turn.",
+          "type": "boolean",
+          "default": true
+        },
+        "show_preview_on_done": {
+          "description": "Show a preview of the final transcribed text when the turn completes.",
+          "type": "boolean",
+          "default": true
+        },
+        "preview_max_chars": {
+          "description": "Maximum characters included in the end-of-turn notification preview.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 120
+        },
+        "done_timeout_ms": {
+          "description": "Auto-dismiss duration in milliseconds for the `\"Done\"` notification (`0` = never expire).",
+          "type": "integer",
+          "format": "int32",
+          "default": 3000
+        },
+        "error_timeout_ms": {
+          "description": "Auto-dismiss duration in milliseconds for `\"Error\"` / `\"Busy\"` notifications.",
+          "type": "integer",
+          "format": "int32",
+          "default": 5000
+        }
+      },
+      "additionalProperties": false
+    },
+    "NotificationBackend": {
+      "description": "Desktop notification transport backend.",
+      "oneOf": [
+        {
+          "description": "Native D-Bus `org.freedesktop.Notifications` via `zbus` (zero subprocess forks, `<1ms` latency).",
+          "type": "string",
+          "const": "dbus"
+        },
+        {
+          "description": "External `dunstify` CLI subprocess fallback.",
+          "type": "string",
+          "const": "dunstify"
+        },
+        {
+          "description": "Disable desktop notifications completely.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "StorageConfig": {
+      "description": "Session state, crash recovery storage, and logging settings.",
+      "type": "object",
+      "properties": {
+        "state_dir": {
+          "description": "Root state directory for `sessions/<id>/batch_NNN.wav`, `session.jsonl`, and `history.log`.",
+          "type": "string",
+          "default": "~/.local/state/voice-input"
+        },
+        "verify_jsonl_before_delete": {
+          "description": "Re-read the last line of `session.jsonl` after `fsync()` before deleting a processed WAV file.",
+          "type": "boolean",
+          "default": true
+        },
+        "write_history_log": {
+          "description": "Append human-readable timestamped records to `<state_dir>/history.log`.",
+          "type": "boolean",
+          "default": true
+        },
+        "remove_empty_session_dir": {
+          "description": "Remove empty session directories once all files inside them have been cleaned up.",
+          "type": "boolean",
+          "default": true
+        },
+        "log_level": {
+          "description": "Tracing log verbosity (`error`, `warn`, `info`, `debug`, `trace`).",
+          "type": "string",
+          "default": "info"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

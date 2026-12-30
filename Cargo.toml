@@ -1,0 +1,55 @@
+[package]
+name = "voice-input"
+version = "2.1.0"
+edition = "2024"
+description = "Fast, low-memory local STT engine & daemon for Arch Linux + Hyprland + PipeWire with pluggable Whisper/ONNX backends, adaptive chunking, and crash recovery"
+readme = "README.md"
+
+[features]
+default = ["whisper"]
+# Core local Whisper engine (whisper.cpp via whisper-rs)
+whisper = ["dep:whisper-rs", "whisper-rs/tracing_backend"]
+# GPU / BLAS acceleration for whisper.cpp (recommended on Intel/AMD/NVIDIA laptops: --features vulkan)
+vulkan = ["whisper", "whisper-rs/vulkan"]
+cuda = ["whisper", "whisper-rs/cuda"]
+hipblas = ["whisper", "whisper-rs/hipblas"]
+openblas = ["whisper", "whisper-rs/openblas"]
+intel-sycl = ["whisper", "whisper-rs/intel-sycl"]
+# Fast CPU ONNX engines (Parakeet, Moonshine, SenseVoice via transcribe-rs + ort)
+onnx = ["dep:transcribe-rs", "dep:ort"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+schemars = { version = "1.2", features = ["derive", "preserve_order"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1.44", features = [
+    "rt-multi-thread",
+    "net",
+    "process",
+    "time",
+    "signal",
+    "sync",
+    "io-util",
+    "macros",
+] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+whisper-rs = { version = "0.16", optional = true }
+transcribe-rs = { version = "0.3.12", optional = true, default-features = false, features = ["onnx"] }
+ort = { version = "=2.0.0-rc.12", optional = true }
+
+[dev-dependencies]
+tempfile = "3.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
