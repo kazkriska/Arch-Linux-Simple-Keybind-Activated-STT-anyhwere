@@ -57,6 +57,45 @@ while [[ $# -gt 0 ]]; do
 done
 
 CARGO_ARGS=(build --release)
+USE_VULKAN=false
+for feat in "${FEATURES[@]}"; do
+  if [[ "$feat" == "vulkan" ]]; then
+    USE_VULKAN=true
+  fi
+done
+
+if [[ "$USE_VULKAN" == "true" ]]; then
+  # Workaround for upstream whisper-rs-sys 0.15.0 + newer Arch shaderc/glslc:
+  # copy_to_quant.comp includes rte.glsl directly AND via generic_binary_head.glsl,
+  # emitting duplicate RoundingModeRTE directives that spirv-opt (-O) rejects.
+  echo "==> Checking whisper-rs-sys Vulkan shader header (rte.glsl include guard)..."
+  cargo metadata --format-version 1 >/dev/null 2>&1 || true
+  CARGO_REG="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+  PATCHED_ANY=false
+  if [[ -d "$CARGO_REG" ]]; then
+    while IFS= read -r -d '' rte_file; do
+      if ! grep -q "RTE_GLSL_GUARD" "$rte_file"; then
+        echo "==> Patching $rte_file with include guard (fixes set_rows_*_rte linker error)..."
+        cat <<'EOF' > "$rte_file"
+#ifndef RTE_GLSL_GUARD
+#define RTE_GLSL_GUARD
+#if RTE16
+#extension GL_EXT_spirv_intrinsics : enable
+spirv_execution_mode(capabilities = [4467], 4462, 16); // RoundingModeRTE, 16 bits
+#endif // RTE16
+#endif // RTE_GLSL_GUARD
+EOF
+        PATCHED_ANY=true
+      fi
+    done < <(find "$CARGO_REG" -path "*/whisper-rs-sys-*/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders/rte.glsl" -print0 2>/dev/null)
+  fi
+  if [[ "$PATCHED_ANY" == "true" ]]; then
+    echo "==> Cleaning stale whisper-rs-sys build artifacts so Vulkan shaders regenerate..."
+    cargo clean --release -p whisper-rs-sys >/dev/null 2>&1 || true
+    rm -rf target/release/build/whisper-rs-sys* target/debug/build/whisper-rs-sys*
+  fi
+fi
+
 if [[ ${#FEATURES[@]} -gt 0 ]]; then
   JOINED=$(IFS=,; echo "${FEATURES[*]}")
   CARGO_ARGS+=(--features "$JOINED")
