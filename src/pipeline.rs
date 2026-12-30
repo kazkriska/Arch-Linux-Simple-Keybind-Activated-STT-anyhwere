@@ -80,6 +80,7 @@ pub struct VoiceInputPipeline {
     output: Arc<dyn OutputBackend>,
     controller: CaptureController,
     cached_capture_cmd: Option<ResolvedCaptureCmd>,
+    capture_wav_copy: Option<PathBuf>,
     custom_sink: Option<LogSink>,
     on_event: Option<Arc<dyn Fn(PipelineEvent) + Send + Sync>>,
 }
@@ -92,6 +93,7 @@ impl VoiceInputPipeline {
             output: Arc::new(SystemOutputBackend),
             controller: CaptureController::new(),
             cached_capture_cmd: None,
+            capture_wav_copy: None,
             custom_sink: None,
             on_event: None,
         }
@@ -109,6 +111,11 @@ impl VoiceInputPipeline {
 
     pub fn with_cached_capture_cmd(mut self, cmd: Option<ResolvedCaptureCmd>) -> Self {
         self.cached_capture_cmd = cmd;
+        self
+    }
+
+    pub fn with_capture_wav_copy(mut self, path: Option<PathBuf>) -> Self {
+        self.capture_wav_copy = path;
         self
     }
 
@@ -177,6 +184,7 @@ impl VoiceInputPipeline {
                 self.output.clone(),
                 self.controller.clone(),
                 self.cached_capture_cmd.clone(),
+                self.capture_wav_copy.clone(),
                 reader,
                 self.on_event.clone(),
             );
@@ -237,7 +245,8 @@ impl VoiceInputPipeline {
             logger.clone(),
             self.controller.clone(),
         )
-        .with_cached_cmd(self.cached_capture_cmd.clone());
+        .with_cached_cmd(self.cached_capture_cmd.clone())
+        .with_capture_wav_copy(self.capture_wav_copy.clone());
 
         if let Some(cb) = rec_event_cb {
             chunker = chunker.with_event_callback(move |ev| cb(PipelineEvent::Recorder(ev)));

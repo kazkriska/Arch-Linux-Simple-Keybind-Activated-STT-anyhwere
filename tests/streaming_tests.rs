@@ -221,3 +221,67 @@ fn test_stream_mode_emits_incrementally_and_commits_cleanly_on_pause() {
         .collect();
     assert!(wavs.is_empty());
 }
+
+#[test]
+fn test_uncommitted_tail_and_stream_telemetry_events() {
+    use voice_input::pipeline::PipelineEvent;
+    use voice_input::recorder::RecorderEvent;
+    use voice_input::worker::WorkerEvent;
+
+    let mut tracker = LocalAgreementTracker::new(2, 1);
+    assert_eq!(
+        tracker.uncommitted_tail("hello world testing"),
+        vec!["hello", "world", "testing"]
+    );
+    assert!(tracker.push_hypothesis("hello world testing").is_empty());
+    assert_eq!(
+        tracker.push_hypothesis("hello world testing now"),
+        vec!["hello", "world"]
+    );
+    assert_eq!(
+        tracker.uncommitted_tail("hello world testing now"),
+        vec!["testing", "now"]
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.state_dir = tmp.path().to_path_buf();
+    cfg.chunking.mode = ChunkingMode::Stream;
+    cfg.chunking.stream_step_ms = 120;
+    cfg.chunking.stream_min_audio_ms = 400;
+    cfg.chunking.stream_pause_commit_ms = 500;
+    cfg.chunking.min_speech_ms = 200;
+    cfg.audio.chunk_read_ms = 100;
+    cfg.output.type_text = true;
+
+    let mut pcm = make_tone(1.4, 4000);
+    pcm.extend_from_slice(&make_silence(0.6));
+    let reader = PacedReader {
+        data: pcm,
+        pos: 0,
+        delay_per_read: Duration::from_millis(25),
+    };
+
+    let saw_audio_level = Arc::new(AtomicBool::new(false));
+    let saw_stream_update = Arc::new(AtomicBool::new(false));
+    let al = saw_audio_level.clone();
+    let su = saw_stream_update.clone();
+
+    let res = VoiceInputPipeline::new(cfg, ProgressiveMockEngine::new())
+        .with_output_backend(CaptureOutput::new())
+        .with_event_callback(move |ev| match ev {
+            PipelineEvent::Recorder(RecorderEvent::AudioLevel { .. }) => {
+                al.store(true, Ordering::SeqCst);
+            }
+            PipelineEvent::Worker(WorkerEvent::StreamUpdate { .. }) => {
+                su.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        })
+        .run_with_reader(reader)
+        .unwrap();
+
+    assert_eq!(res.text, "one two three four five six");
+    assert!(saw_audio_level.load(Ordering::SeqCst));
+    assert!(saw_stream_update.load(Ordering::SeqCst));
+}

@@ -145,3 +145,93 @@ async fn test_daemon_ipc_lifecycle_and_idle_model_offload() {
     daemon_task.await.unwrap().unwrap();
     assert!(!sock.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_daemon_ipc_reload_updates_config_and_rejects_while_recording() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let sock = tmp.path().join("voice-input-reload.sock");
+
+    let mut cfg = Config::default();
+    cfg.storage.state_dir = state_dir.clone();
+    cfg.daemon.socket_path = sock.clone();
+    cfg.notifications.enabled = false;
+    cfg.engine.idle_unload_secs = 60;
+    cfg.expand_paths();
+    cfg.save_to_path(&cfg_path).unwrap();
+
+    let engine = TrackingMockEngine::new();
+    let runner: TurnRunnerFn = Arc::new(|cfg, eng, _output, controller, _cached, on_event| {
+        eng.load()?;
+        on_event(PipelineEvent::Listening);
+        while !controller.is_stopped() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let res = TurnResult {
+            session_id: "reload-sess".to_string(),
+            session_dir: cfg.sessions_dir().join("reload-sess"),
+            text: "ok".to_string(),
+            word_count: 1,
+            duration_s: 0.5,
+            batches_processed: 1,
+            batches_skipped: 0,
+            batches_failed: 0,
+            batches_preserved: 0,
+            transcribe_s: 0.05,
+            copied_to_clipboard: false,
+        };
+        on_event(PipelineEvent::TurnComplete(res.clone()));
+        Ok(res)
+    });
+
+    let daemon_cfg = cfg.clone();
+    let daemon_cfg_path = cfg_path.clone();
+    let daemon_task = tokio::spawn(async move {
+        voice_input::daemon::run_daemon_with_config_path(
+            daemon_cfg,
+            Some(daemon_cfg_path),
+            engine,
+            None,
+            Some(runner),
+        )
+        .await
+    });
+
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sock.exists());
+
+    let st0 = voice_input::daemon::query_daemon_status(&sock).unwrap();
+    assert_eq!(st0.idle_unload_secs, 60);
+
+    // Modify config.toml on disk and send reload while idle.
+    let mut updated = cfg.clone();
+    updated.engine.idle_unload_secs = 123;
+    updated.save_to_path(&cfg_path).unwrap();
+
+    let reload_reply = send_client_command(&sock, "reload").unwrap();
+    assert!(reload_reply.contains("ok: reloaded"), "got: {reload_reply}");
+
+    let st1 = voice_input::daemon::query_daemon_status(&sock).unwrap();
+    assert_eq!(st1.idle_unload_secs, 123);
+
+    // Start recording and confirm reload is rejected cleanly with `busy:`.
+    let start_reply = send_client_command(&sock, "toggle").unwrap();
+    assert!(start_reply.contains("ok: recording"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let busy_reply = send_client_command(&sock, "reload").unwrap();
+    assert!(busy_reply.starts_with("busy:"), "got: {busy_reply}");
+
+    let _ = send_client_command(&sock, "toggle").unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let quit_reply = send_client_command(&sock, "quit").unwrap();
+    assert!(quit_reply.contains("ok: shutting down"));
+    daemon_task.await.unwrap().unwrap();
+}

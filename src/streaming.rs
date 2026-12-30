@@ -138,6 +138,23 @@ impl LocalAgreementTracker {
         &self.committed
     }
 
+    /// Return trailing words in `latest_hypothesis` that have not yet been committed.
+    pub fn uncommitted_tail(&self, latest_hypothesis: &str) -> Vec<String> {
+        let words: Vec<String> = latest_hypothesis
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let start = self.aligned_committed_len(&words);
+        if start < words.len() {
+            words[start..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn reset(&mut self) {
         self.committed.clear();
         self.history.clear();
@@ -232,6 +249,7 @@ pub fn run_streaming_turn<R: Read + Send>(
     output: Arc<dyn OutputBackend>,
     controller: CaptureController,
     cached_capture_cmd: Option<ResolvedCaptureCmd>,
+    capture_wav_copy: Option<PathBuf>,
     reader: Option<R>,
     on_event: Option<Arc<dyn Fn(PipelineEvent) + Send + Sync>>,
 ) -> Result<TurnResult> {
@@ -286,6 +304,7 @@ pub fn run_streaming_turn<R: Read + Send>(
             &session_dir,
             &logger,
             &controller,
+            capture_wav_copy,
             &shared,
             &on_event,
             r,
@@ -296,6 +315,7 @@ pub fn run_streaming_turn<R: Read + Send>(
             &logger,
             &controller,
             cached_capture_cmd,
+            capture_wav_copy,
             &shared,
             &on_event,
         ),
@@ -497,24 +517,35 @@ fn run_stream_worker(
                 samples_f32: Some(&samples),
                 initial_prompt: prompt.as_deref(),
             }) {
-                stats.total_transcribe_s += t0.elapsed().as_secs_f64();
+                let elapsed = t0.elapsed();
+                stats.total_transcribe_s += elapsed.as_secs_f64();
+                let pass_ms = elapsed.as_millis() as u64;
                 let cleaned = if config.output.trim_whitespace {
                     raw.trim()
                 } else {
                     raw.as_str()
                 };
                 let newly_agreed = tracker.push_hypothesis(cleaned);
+                let committed_delta = newly_agreed.join(" ");
+                let draft_tail = tracker.uncommitted_tail(cleaned).join(" ");
                 if !newly_agreed.is_empty() {
-                    let chunk_text = newly_agreed.join(" ");
                     emit_streamed_words(
                         config,
                         &logger,
                         &output,
                         expected_window.as_deref(),
                         batch_id,
-                        &chunk_text,
+                        &committed_delta,
                         &mut stats,
                     );
+                }
+                if let Some(cb) = &on_event {
+                    cb(PipelineEvent::Worker(WorkerEvent::StreamUpdate {
+                        batch_id,
+                        committed_delta,
+                        draft_tail,
+                        pass_ms,
+                    }));
                 }
             }
             continue;
@@ -621,8 +652,8 @@ fn process_finalized_utterance(
     };
 
     let (tail_words, full_utterance) = tracker.finalize(&cleaned);
+    let tail_str = tail_words.join(" ");
     if !tail_words.is_empty() {
-        let tail_str = tail_words.join(" ");
         emit_streamed_words(
             config,
             logger,
@@ -632,6 +663,14 @@ fn process_finalized_utterance(
             &tail_str,
             stats,
         );
+    }
+    if let Some(cb) = on_event {
+        cb(PipelineEvent::Worker(WorkerEvent::StreamUpdate {
+            batch_id: utt.batch_id,
+            committed_delta: tail_str,
+            draft_tail: String::new(),
+            pass_ms: (transcribe_s * 1000.0) as u64,
+        }));
     }
 
     let verified = logger.append_and_verify(
@@ -741,12 +780,14 @@ fn emit_streamed_words(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream_capture_live(
     config: &Config,
     session_dir: &Path,
     logger: &SessionLogger,
     controller: &CaptureController,
     cached_cmd: Option<ResolvedCaptureCmd>,
+    capture_wav_copy: Option<PathBuf>,
     shared: &Arc<(Mutex<SharedStreamState>, Condvar)>,
     on_event: &Option<Arc<dyn Fn(PipelineEvent) + Send + Sync>>,
 ) -> Result<f64> {
@@ -774,6 +815,7 @@ fn run_stream_capture_live(
         session_dir,
         logger,
         controller,
+        capture_wav_copy,
         shared,
         on_event,
         stdout,
@@ -784,11 +826,13 @@ fn run_stream_capture_live(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream_capture_reader<R: Read>(
     config: &Config,
     session_dir: &Path,
     logger: &SessionLogger,
     controller: &CaptureController,
+    capture_wav_copy: Option<PathBuf>,
     shared: &Arc<(Mutex<SharedStreamState>, Condvar)>,
     on_event: &Option<Arc<dyn Fn(PipelineEvent) + Send + Sync>>,
     mut reader: R,
@@ -796,6 +840,15 @@ fn run_stream_capture_reader<R: Read>(
     let mut total_duration_s = 0.0_f64;
     let mut batch_id: usize = 1;
     let mut writer: Option<StreamingWavWriter> = None;
+    let mut copy_writer = capture_wav_copy.as_ref().and_then(|p| {
+        StreamingWavWriter::create(
+            p,
+            config.audio.sample_rate,
+            config.audio.channels,
+            AudioConfig::SAMPLE_WIDTH as u16,
+        )
+        .ok()
+    });
     let mut last_sync_at = Instant::now();
     let mut last_elapsed_shown: Option<u64> = None;
     let mut silence_ms = 0.0_f64;
@@ -838,6 +891,10 @@ fn run_stream_capture_reader<R: Read>(
             }
             if aligned.is_empty() {
                 continue;
+            }
+
+            if let Some(cw) = copy_writer.as_mut() {
+                let _ = cw.write(&aligned);
             }
 
             if writer.is_none() {
@@ -898,6 +955,16 @@ fn run_stream_capture_reader<R: Read>(
                 if speech_ms >= c.min_speech_ms as f64 - EPS {
                     has_speech = true;
                 }
+            }
+
+            if let Some(cb) = on_event {
+                cb(PipelineEvent::Recorder(RecorderEvent::AudioLevel {
+                    rms,
+                    peak_rms,
+                    is_speech: has_speech,
+                    silence_ms,
+                    speech_ms,
+                }));
             }
 
             // Append normalized f32 samples to shared rolling utterance buffer.
@@ -968,6 +1035,15 @@ fn run_stream_capture_reader<R: Read>(
         }
         Ok(())
     })();
+
+    if let Some(mut cw) = copy_writer.take() {
+        let data_bytes = cw.data_bytes;
+        let p = cw.path.clone();
+        let _ = cw.close();
+        if data_bytes == 0 {
+            let _ = fs::remove_file(p);
+        }
+    }
 
     if let Some(mut w_owned) = writer.take() {
         let dur = w_owned.duration_s();

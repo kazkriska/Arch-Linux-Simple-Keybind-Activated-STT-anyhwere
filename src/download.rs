@@ -132,18 +132,28 @@ pub fn list_presets() {
     println!("\nUsage: voice-input download-model <preset>");
 }
 
-fn curl_download(url: &str, target: &Path) -> Result<()> {
+fn curl_download(url: &str, target: &Path, show_progress_bar: bool) -> Result<()> {
     let tmp_target = target.with_extension("part");
-    let status = Command::new("curl")
-        .args(["-fL", "--progress-bar", "-o"])
+    let mut cmd = Command::new("curl");
+    if show_progress_bar {
+        cmd.args(["-fL", "--progress-bar", "-o"]);
+    } else {
+        cmd.args(["-fL", "-sS", "-o"]);
+    }
+    let output = cmd
         .arg(&tmp_target)
         .arg(url)
-        .status()
+        .output()
         .context("Failed to execute `curl`. Install curl or download the model manually.")?;
 
-    if !status.success() {
+    if !output.status.success() {
         let _ = fs::remove_file(&tmp_target);
-        bail!("curl download failed with status {status} for {url}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("curl download failed with status {} for {url}", output.status);
+        }
+        bail!("curl download failed ({}): {detail}", output.status);
     }
 
     fs::rename(&tmp_target, target)
@@ -155,34 +165,54 @@ fn curl_download(url: &str, target: &Path) -> Result<()> {
 ///
 /// Returns `(backend_key, installed_model_path)`.
 pub fn download_model_preset(preset_name: &str, dest_dir: &Path) -> Result<(&'static str, PathBuf)> {
+    download_model_preset_impl(preset_name, dest_dir, true, |msg| println!("{msg}"))
+}
+
+/// Download a model preset while streaming human-readable progress messages to `on_status`.
+pub fn download_model_preset_with_log(
+    preset_name: &str,
+    dest_dir: &Path,
+    on_status: impl FnMut(&str),
+) -> Result<(&'static str, PathBuf)> {
+    download_model_preset_impl(preset_name, dest_dir, false, on_status)
+}
+
+fn download_model_preset_impl(
+    preset_name: &str,
+    dest_dir: &Path,
+    show_progress_bar: bool,
+    mut on_status: impl FnMut(&str),
+) -> Result<(&'static str, PathBuf)> {
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("Failed to create models directory {}", dest_dir.display()))?;
 
     if let Some(onnx) = ONNX_PRESETS.iter().find(|p| p.name == preset_name) {
         let model_dir = dest_dir.join(onnx.subdir);
         fs::create_dir_all(&model_dir)?;
-        println!(
+        on_status(&format!(
             "Downloading ONNX preset {} ({}) -> {}",
             onnx.name,
             onnx.size_hint,
             model_dir.display()
-        );
+        ));
 
         match onnx.source {
             OnnxSource::Files(files) => {
                 for (fname, url) in files {
                     let target = model_dir.join(fname);
                     if target.is_file() {
-                        println!("  [exists] {fname}");
+                        on_status(&format!("  [exists] {fname}"));
                         continue;
                     }
-                    println!("  Downloading {fname}...");
-                    curl_download(url, &target)?;
+                    on_status(&format!("  Downloading {fname}..."));
+                    curl_download(url, &target, show_progress_bar)?;
                 }
             }
             OnnxSource::Tarball(url) => {
                 let archive = dest_dir.join(format!("{}.tar.gz", onnx.name));
-                curl_download(url, &archive)?;
+                on_status(&format!("  Downloading archive {}...", onnx.name));
+                curl_download(url, &archive, show_progress_bar)?;
+                on_status("  Extracting archive...");
                 let tmp_extract = dest_dir.join(format!(".extract-{}", onnx.name));
                 let _ = fs::remove_dir_all(&tmp_extract);
                 fs::create_dir_all(&tmp_extract)?;
@@ -220,25 +250,25 @@ pub fn download_model_preset(preset_name: &str, dest_dir: &Path) -> Result<(&'st
             }
         }
 
-        println!("\nSaved ONNX model to {}", model_dir.display());
-        println!(
+        on_status(&format!("Saved ONNX model to {}", model_dir.display()));
+        on_status(&format!(
             "To activate it in ~/.config/voice-input/config.toml:\n\n  [engine]\n  backend = \"{}\"\n  model_path = \"{}\"\n",
             onnx.backend_key,
             model_dir.display()
-        );
+        ));
         return Ok((onnx.backend_key, model_dir));
     }
 
     if let Some(preset) = WHISPER_PRESETS.iter().find(|p| p.name == preset_name) {
         let target = dest_dir.join(preset.filename);
-        println!(
+        on_status(&format!(
             "Downloading Whisper preset {} ({}) -> {}",
             preset.name,
             preset.size_hint,
             target.display()
-        );
-        curl_download(preset.url, &target)?;
-        println!("Saved model to {}", target.display());
+        ));
+        curl_download(preset.url, &target, show_progress_bar)?;
+        on_status(&format!("Saved model to {}", target.display()));
         return Ok(("whisper", target));
     }
 

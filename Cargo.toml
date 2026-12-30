@@ -6,7 +6,7 @@ description = "Fast, low-memory local STT engine & daemon for Arch Linux + Hyprl
 readme = "README.md"
 
 [features]
-default = ["whisper", "onnx"]
+default = ["whisper", "onnx", "gui"]
 # Core local Whisper engine (whisper.cpp via whisper-rs)
 whisper = ["dep:whisper-rs", "whisper-rs/tracing_backend"]
 # GPU / BLAS acceleration for whisper.cpp (recommended on Intel/AMD/NVIDIA laptops: --features vulkan)
@@ -17,6 +17,8 @@ openblas = ["whisper", "whisper-rs/openblas"]
 intel-sycl = ["whisper", "whisper-rs/intel-sycl"]
 # Fast CPU ONNX engines (Parakeet, Moonshine, SenseVoice via transcribe-rs + ort)
 onnx = ["dep:transcribe-rs", "dep:ort"]
+# Native desktop GUI studio (eframe/egui over glow + Wayland/X11 + XDG portal file dialogs)
+gui = ["dep:eframe", "dep:egui", "dep:rfd"]
 
 [dependencies]
 anyhow = "1.0"
@@ -44,6 +46,9 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 whisper-rs = { version = "0.16", optional = true }
 transcribe-rs = { version = "0.3.12", optional = true, default-features = false, features = ["onnx"] }
 ort = { version = "=2.0.0-rc.12", optional = true }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard", "accesskit"] }
+egui = { version = "0.38", optional = true }
+rfd = { version = "0.18", optional = true, default-features = false, features = ["xdg-portal", "wayland"] }
 
 [dev-dependencies]
 tempfile = "3.15"

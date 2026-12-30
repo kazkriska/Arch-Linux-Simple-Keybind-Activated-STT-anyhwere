@@ -1,9 +1,12 @@
 //! `voice-input` library exports.
 
+pub mod benchmark;
 pub mod config;
 pub mod daemon;
 pub mod download;
 pub mod engine;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod logger;
 pub mod notify;
 pub mod output;

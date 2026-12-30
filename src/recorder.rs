@@ -346,6 +346,13 @@ pub enum RecorderEvent {
         has_speech: bool,
         peak_rms: f64,
     },
+    AudioLevel {
+        rms: f64,
+        peak_rms: f64,
+        is_speech: bool,
+        silence_ms: f64,
+        speech_ms: f64,
+    },
 }
 
 /// Handle allowing external threads (Ctrl+C, daemon `stop`, max-turn timer) to stop capture immediately.
@@ -401,6 +408,7 @@ pub struct AudioChunker<'a> {
     logger: SessionLogger,
     controller: CaptureController,
     cached_cmd: Option<ResolvedCaptureCmd>,
+    capture_wav_copy: Option<PathBuf>,
     on_event: Option<Box<dyn FnMut(RecorderEvent) + Send + 'a>>,
 }
 
@@ -417,12 +425,18 @@ impl<'a> AudioChunker<'a> {
             logger,
             controller,
             cached_cmd: None,
+            capture_wav_copy: None,
             on_event: None,
         }
     }
 
     pub fn with_cached_cmd(mut self, cmd: Option<ResolvedCaptureCmd>) -> Self {
         self.cached_cmd = cmd;
+        self
+    }
+
+    pub fn with_capture_wav_copy(mut self, path: Option<PathBuf>) -> Self {
+        self.capture_wav_copy = path;
         self
     }
 
@@ -508,6 +522,16 @@ impl<'a> AudioChunker<'a> {
         let mut carryover: Vec<u8> = Vec::with_capacity(frame_bytes);
         let mut aligned: Vec<u8> = Vec::with_capacity(bytes_per_read + frame_bytes);
 
+        let mut copy_writer = self.capture_wav_copy.as_ref().and_then(|p| {
+            StreamingWavWriter::create(
+                p,
+                self.config.audio.sample_rate,
+                self.config.audio.channels,
+                AudioConfig::SAMPLE_WIDTH as u16,
+            )
+            .ok()
+        });
+
         let loop_res: Result<()> = (|| {
             while !self.controller.is_stopped() {
                 let n = match reader.read(&mut read_buf) {
@@ -532,6 +556,10 @@ impl<'a> AudioChunker<'a> {
                 }
                 if aligned.is_empty() {
                     continue;
+                }
+
+                if let Some(cw) = copy_writer.as_mut() {
+                    let _ = cw.write(&aligned);
                 }
 
                 if writer.is_none() {
@@ -595,6 +623,16 @@ impl<'a> AudioChunker<'a> {
                     } else {
                         0.3 * rms + 0.7 * speech_rms_ema
                     };
+                }
+
+                if let Some(cb) = self.on_event.as_mut() {
+                    cb(RecorderEvent::AudioLevel {
+                        rms,
+                        peak_rms,
+                        is_speech: has_speech,
+                        silence_ms,
+                        speech_ms,
+                    });
                 }
 
                 // Optional global max-turn safety cap.
@@ -678,6 +716,15 @@ impl<'a> AudioChunker<'a> {
             }
             Ok(())
         })();
+
+        if let Some(mut cw) = copy_writer.take() {
+            let data_bytes = cw.data_bytes;
+            let p = cw.path.clone();
+            let _ = cw.close();
+            if data_bytes == 0 {
+                let _ = fs::remove_file(p);
+            }
+        }
 
         if let Some(w_owned) = writer.take() {
             let samples_owned = std::mem::take(&mut samples_f32);
@@ -775,4 +822,96 @@ pub(crate) fn terminate_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Stream live microphone RMS levels without loading any STT model (used by GUI Mic Check).
+pub fn stream_mic_levels(
+    audio: &AudioConfig,
+    silence_rms: f64,
+    min_speech_ms: u64,
+    controller: CaptureController,
+    mut on_level: impl FnMut(RecorderEvent),
+) -> Result<()> {
+    let cmd = resolve_and_check_audio_backend(audio)?;
+    let mut child = Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to spawn {}", cmd.program.display()))?;
+
+    controller.set_child_pid(Some(child.id()));
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("Capture process stdout pipe was not created")?;
+
+    let bytes_per_read = audio.bytes_per_read();
+    let bytes_per_sec = audio.bytes_per_second() as f64;
+    let frame_bytes = audio.frame_bytes();
+    let mut read_buf = vec![0u8; bytes_per_read];
+    let mut carryover: Vec<u8> = Vec::with_capacity(frame_bytes);
+    let mut aligned: Vec<u8> = Vec::with_capacity(bytes_per_read + frame_bytes);
+    let mut peak_rms = 0.0_f64;
+    let mut silence_ms = 0.0_f64;
+    let mut speech_ms = 0.0_f64;
+    let mut has_speech = false;
+
+    let res: Result<()> = (|| {
+        while !controller.is_stopped() {
+            let n = match stdout.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("Error reading mic check PCM stream"),
+            };
+
+            aligned.clear();
+            if !carryover.is_empty() {
+                aligned.extend_from_slice(&carryover);
+                carryover.clear();
+            }
+            aligned.extend_from_slice(&read_buf[..n]);
+            let rem = aligned.len() % frame_bytes;
+            if rem != 0 {
+                let split_at = aligned.len() - rem;
+                carryover.extend_from_slice(&aligned[split_at..]);
+                aligned.truncate(split_at);
+            }
+            if aligned.is_empty() {
+                continue;
+            }
+
+            let rms = compute_rms(&aligned);
+            peak_rms = peak_rms.max(rms);
+            let chunk_ms = (aligned.len() as f64 / bytes_per_sec) * 1000.0;
+            if rms < silence_rms {
+                silence_ms += chunk_ms;
+                if silence_ms >= 350.0 {
+                    speech_ms = 0.0;
+                    has_speech = false;
+                }
+            } else {
+                silence_ms = 0.0;
+                speech_ms += chunk_ms;
+                if speech_ms >= min_speech_ms as f64 - EPS {
+                    has_speech = true;
+                }
+            }
+
+            on_level(RecorderEvent::AudioLevel {
+                rms,
+                peak_rms,
+                is_speech: has_speech,
+                silence_ms,
+                speech_ms,
+            });
+        }
+        Ok(())
+    })();
+
+    terminate_child(&mut child);
+    controller.set_child_pid(None);
+    res
 }

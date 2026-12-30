@@ -34,6 +34,12 @@ pub enum WorkerEvent {
         batch_id: usize,
         error: String,
     },
+    StreamUpdate {
+        batch_id: usize,
+        committed_delta: String,
+        draft_tail: String,
+        pass_ms: u64,
+    },
 }
 
 /// Statistics accumulated across one turn by [`TranscriptionWorker`].

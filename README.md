@@ -82,8 +82,25 @@ voice-input download-model parakeet-tdt-int8
 voice-input config validate
 voice-input config show
 voice-input status
+voice-input reload
 voice-input recover
 ```
+
+## GUI Studio (`voice-input gui`)
+
+Launch the native desktop workbench (`eframe`/`egui` over `glow` + Wayland/X11) to tweak any configuration field live, run safe in-GUI STT turns with a live RMS mic meter and pop-out Transcript Dialog, benchmark multiple models/configs on a reusable audio clip, and push changes directly to the running daemon via `voice-input reload`:
+
+```bash
+voice-input gui
+```
+
+- **Draft experimentation**: Test unsaved tweaks immediately using a warm cached model; click **Save & Reload Daemon** when satisfied to apply changes to `SUPER + D` without restarting `voice-input.service`.
+- **Transcript Dialog**: Renders live LocalAgreement-2 committed words + muted tentative draft tail safely in-GUI, or switch to **Real `wtype`** mode to test keystroke glide inside the dialog's editable scratchpad.
+- **Headless CLI-only build**: `cargo build --release --no-default-features --features whisper,onnx`
+- **Optional Hyprland float rule** (`~/.config/hypr/hyprland.conf`):
+  ```ini
+  windowrulev2 = float, class:^(voice-input-gui)$
+  ```
 
 ## Development & Tests
 

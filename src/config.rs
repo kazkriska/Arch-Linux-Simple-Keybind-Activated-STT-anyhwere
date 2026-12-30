@@ -789,6 +789,100 @@ impl Config {
     pub fn to_toml_pretty(&self) -> Result<String> {
         toml::to_string_pretty(self).context("Failed to serialize TOML config")
     }
+
+    /// Validate, update adjacent `config.schema.json`, and atomically save `config.toml`.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create config directory {}", parent.display())
+            })?;
+        }
+
+        let schema_path = path.with_file_name("config.schema.json");
+        let schema_json = Self::json_schema_pretty()?;
+        fs::write(&schema_path, schema_json)
+            .with_context(|| format!("Failed to write schema to {}", schema_path.display()))?;
+
+        let toml_body = self.to_toml_pretty()?;
+        let content = format!(
+            "#:schema ./config.schema.json\n# Voice Input v2 (Rust) configuration\n\n{toml_body}"
+        );
+
+        let tmp_path = path.with_extension("toml.tmp");
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path).with_context(|| {
+                format!("Failed to create temp config file {}", tmp_path.display())
+            })?;
+            file.write_all(content.as_bytes()).with_context(|| {
+                format!("Failed to write temp config file {}", tmp_path.display())
+            })?;
+            file.sync_all().with_context(|| {
+                format!("Failed to fsync temp config file {}", tmp_path.display())
+            })?;
+        }
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "Failed to replace {} with {}",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Repair common out-of-range numeric fields and chunking invariants so `validate()` succeeds.
+    pub fn auto_fix_bounds(&mut self) {
+        self.engine.beam_size = self.engine.beam_size.max(1);
+        self.engine.temperature = self.engine.temperature.clamp(0.0, 1.0);
+        self.engine.temperature_inc = self.engine.temperature_inc.clamp(0.0, 1.0);
+        if self.audio.sample_rate == 0 {
+            self.audio.sample_rate = 16_000;
+        }
+        self.audio.channels = self.audio.channels.clamp(1, 2);
+        self.audio.chunk_read_ms = self.audio.chunk_read_ms.max(20);
+        if self.audio.flush_interval_s <= 0.0 || !self.audio.flush_interval_s.is_finite() {
+            self.audio.flush_interval_s = 1.0;
+        }
+        self.notifications.clock_interval_ms = self.notifications.clock_interval_ms.max(100);
+
+        let c = &mut self.chunking;
+        if !c.silence_rms_threshold.is_finite() || c.silence_rms_threshold < 0.0 {
+            c.silence_rms_threshold = 0.0;
+        }
+        c.dip_rms_ratio = if c.dip_rms_ratio.is_finite() {
+            c.dip_rms_ratio.clamp(0.0, 1.0)
+        } else {
+            0.30
+        };
+        c.stream_step_ms = c.stream_step_ms.max(100);
+        if !c.stream_max_utterance_secs.is_finite() || c.stream_max_utterance_secs <= 1.0 {
+            c.stream_max_utterance_secs = 2.0;
+        }
+        c.stream_agreement_passes = c.stream_agreement_passes.max(1);
+
+        if !c.hard_chunk_seconds.is_finite() || c.hard_chunk_seconds < 1.0 {
+            c.hard_chunk_seconds = 1.0;
+        }
+        if !c.soft_chunk_seconds.is_finite() {
+            c.soft_chunk_seconds = c.hard_chunk_seconds;
+        }
+        c.soft_chunk_seconds = c.soft_chunk_seconds.clamp(0.5, c.hard_chunk_seconds);
+        if !c.min_chunk_seconds.is_finite() {
+            c.min_chunk_seconds = c.hard_chunk_seconds.min(5.0);
+        }
+        c.min_chunk_seconds = c.min_chunk_seconds.clamp(0.5, c.hard_chunk_seconds);
+        if !c.early_pause_seconds.is_finite() {
+            c.early_pause_seconds = c.min_chunk_seconds.min(3.0);
+        }
+        c.early_pause_seconds = c.early_pause_seconds.clamp(0.1, c.min_chunk_seconds);
+        if !c.grace_window_seconds.is_finite() || c.grace_window_seconds < 0.0 {
+            c.grace_window_seconds = 0.0;
+        }
+    }
 }
 
 /// Expand leading `~` or `~/` using `$HOME`.

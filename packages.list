@@ -6,3 +6,6 @@ sudo pacman -S --needed rustup cmake clang base-devel
 
 # Optional (RECOMMENDED on Intel laptops with integrated GPU for --features vulkan):
 sudo pacman -S --needed vulkan-intel vulkan-icd-loader shaderc vulkan-headers
+
+# Native GUI Studio runtime libraries (standard on Arch + Hyprland):
+sudo pacman -S --needed mesa libxkbcommon xdg-desktop-portal

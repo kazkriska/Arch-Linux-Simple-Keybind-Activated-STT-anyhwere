@@ -2,28 +2,27 @@
 //! crash recovery, hardware benchmark, config/schema tools, Hyprland snippets, and model downloader).
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
+use voice_input::benchmark::{
+    build_default_variants, record_benchmark_wav, run_single_benchmark,
+};
 use voice_input::config::{
     ChunkingMode, Config, EngineBackend, FocusGuardMode, expand_tilde,
 };
-use voice_input::daemon::{run_daemon, send_client_command};
+use voice_input::daemon::{run_daemon_with_config_path, send_client_command};
 use voice_input::download::{download_model_preset, list_presets};
-use voice_input::engine::{TranscribeInput, build_engine, load_wav_pcm_f32};
+use voice_input::engine::{build_engine, load_wav_pcm_f32};
 use voice_input::output::{SystemOutputBackend, generate_hyprland_snippets};
 use voice_input::pipeline::VoiceInputPipeline;
-use voice_input::recorder::{
-    CaptureController, StreamingWavWriter, resolve_and_check_audio_backend,
-};
+use voice_input::recorder::CaptureController;
 use voice_input::recovery::{find_orphaned_batches, recover_orphaned_batches};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -282,6 +281,10 @@ enum Commands {
     Stop,
     /// Query daemon status, loaded model state, and live RSS memory usage as JSON.
     Status,
+    /// Launch the native desktop GUI studio for config tweaking, live STT turns, and benchmarking.
+    Gui,
+    /// Reload configuration live in the running daemon (when idle).
+    Reload,
     /// Immediately offload the model from RAM in the running daemon (if idle).
     Unload,
     /// Gracefully shut down the running daemon.
@@ -353,46 +356,14 @@ fn init_tracing(level: &str) {
         .try_init();
 }
 
-fn record_benchmark_wav(cfg: &Config, seconds: u64, out_wav: &Path) -> Result<()> {
-    let cmd = resolve_and_check_audio_backend(&cfg.audio)?;
-    println!("Recording {seconds}s benchmark clip from default mic... Speak clearly now!");
-    let mut child = Command::new(&cmd.program)
-        .args(&cmd.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to spawn {}", cmd.program.display()))?;
-
-    let mut stdout = child.stdout.take().context("Missing stdout pipe")?;
-    let mut writer =
-        StreamingWavWriter::create(out_wav, cfg.audio.sample_rate, cfg.audio.channels, 2)?;
-    let target_bytes = cfg.audio.bytes_per_second() * seconds as usize;
-    let mut read_buf = vec![0u8; cfg.audio.bytes_per_read()];
-    let mut total = 0usize;
-
-    while total < target_bytes {
-        let to_read = read_buf.len().min(target_bytes - total);
-        let n = stdout.read(&mut read_buf[..to_read])?;
-        if n == 0 {
-            break;
-        }
-        writer.write(&read_buf[..n])?;
-        total += n;
-    }
-    writer.close()?;
-    let _ = child.kill();
-    let _ = child.wait();
-    println!("Recorded {:.2}s to {}\n", writer.duration_s(), out_wav.display());
-    Ok(())
-}
-
 fn run_benchmark(base_cfg: Config, wav_opt: Option<PathBuf>, seconds: u64) -> Result<()> {
     let (wav_path, cleanup_tmp) = match wav_opt {
         Some(p) => (expand_tilde(&p), false),
         None => {
             let tmp = std::env::temp_dir().join("voice-input-benchmark.wav");
-            record_benchmark_wav(&base_cfg, seconds, &tmp)?;
+            println!("Recording {seconds}s benchmark clip from default mic... Speak clearly now!");
+            let dur = record_benchmark_wav(&base_cfg, seconds, &tmp, None, None)?;
+            println!("Recorded {dur:.2}s to {}\n", tmp.display());
             (tmp, true)
         }
     };
@@ -406,64 +377,12 @@ fn run_benchmark(base_cfg: Config, wav_opt: Option<PathBuf>, seconds: u64) -> Re
         base_cfg.audio.sample_rate
     );
 
-    let mut variants: Vec<(String, Config)> = Vec::new();
-    if base_cfg.engine.backend == EngineBackend::Whisper {
-        let mut cpu_g = base_cfg.clone();
-        cpu_g.engine.use_gpu = false;
-        cpu_g.engine.flash_attention = false;
-        cpu_g.engine.beam_size = 1;
-        variants.push(("whisper CPU (beam=1)".to_string(), cpu_g));
-
-        let mut cpu_b5 = base_cfg.clone();
-        cpu_b5.engine.use_gpu = false;
-        cpu_b5.engine.flash_attention = false;
-        cpu_b5.engine.beam_size = 5;
-        variants.push(("whisper CPU (beam=5)".to_string(), cpu_b5));
-
-        if cfg!(any(
-            feature = "vulkan",
-            feature = "cuda",
-            feature = "hipblas",
-            feature = "intel-sycl"
-        )) {
-            let mut gpu_no_fa = base_cfg.clone();
-            gpu_no_fa.engine.use_gpu = true;
-            gpu_no_fa.engine.flash_attention = false;
-            gpu_no_fa.engine.beam_size = 1;
-            variants.push(("whisper GPU (flash_attn=false, beam=1)".to_string(), gpu_no_fa));
-
-            let mut gpu_fa = base_cfg.clone();
-            gpu_fa.engine.use_gpu = true;
-            gpu_fa.engine.flash_attention = true;
-            gpu_fa.engine.beam_size = 1;
-            variants.push(("whisper GPU (flash_attn=true, beam=1)".to_string(), gpu_fa));
-        }
-    } else {
-        variants.push((
-            format!("{} ({})", base_cfg.engine.backend_label(), base_cfg.engine.model_path.display()),
-            base_cfg.clone(),
-        ));
-    }
-
-    for (label, cfg) in variants {
-        let engine = build_engine(&cfg)?;
-        let t_load = Instant::now();
-        engine.load()?;
-        let load_ms = t_load.elapsed().as_millis();
-
-        let t_stt = Instant::now();
-        let text = engine.transcribe(TranscribeInput {
-            wav_path: &wav_path,
-            samples_f32: Some(&samples),
-            initial_prompt: None,
-        })?;
-        let stt_s = t_stt.elapsed().as_secs_f64();
-        let rtf = if audio_s > 0.0 { stt_s / audio_s } else { 0.0 };
-        engine.unload();
-
+    let variants = build_default_variants(&base_cfg);
+    for spec in variants {
+        let res = run_single_benchmark(&spec, &wav_path, &samples, audio_s)?;
         println!(
             "  {:<40} load={:>5}ms  stt={:>5.2}s  RTF={:>5.2}x\n    -> \"{}\"\n",
-            label, load_ms, stt_s, rtf, text
+            res.label, res.load_ms, res.stt_s, res.rtf, res.text
         );
     }
 
@@ -555,6 +474,7 @@ fn real_main() -> Result<()> {
             Commands::Start => Some("start"),
             Commands::Stop => Some("stop"),
             Commands::Status => Some("status"),
+            Commands::Reload => Some("reload"),
             Commands::Unload => Some("unload"),
             Commands::Quit => Some("quit"),
             _ => None,
@@ -648,7 +568,7 @@ fn real_main() -> Result<()> {
     cli.overrides.apply(&mut config)?;
     init_tracing(&config.storage.log_level);
 
-    if let Some(p) = loaded_from {
+    if let Some(ref p) = loaded_from {
         tracing::debug!("Loaded config from {}", p.display());
     }
 
@@ -660,6 +580,19 @@ fn real_main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Run) {
         Commands::Run => run_standalone(config),
+        Commands::Gui => {
+            #[cfg(feature = "gui")]
+            {
+                voice_input::gui::run_gui(config, loaded_from)
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = loaded_from;
+                anyhow::bail!(
+                    "This binary was built without the `gui` feature. Rebuild with `cargo build --release --features gui`."
+                );
+            }
+        }
         Commands::Recover => {
             let engine = build_engine(&config)?;
             recover_orphaned_batches(&config, engine, Arc::new(SystemOutputBackend), None)?;
@@ -673,7 +606,13 @@ fn real_main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("Failed to start Tokio runtime")?;
-            rt.block_on(run_daemon(config, engine, None, None))
+            rt.block_on(run_daemon_with_config_path(
+                config,
+                loaded_from,
+                engine,
+                None,
+                None,
+            ))
         }
         Commands::HyprlandSnippet { binary } => {
             let (lua, conf) = generate_hyprland_snippets(&config.hyprland, &binary);
@@ -695,6 +634,7 @@ fn real_main() -> Result<()> {
         | Commands::Start
         | Commands::Stop
         | Commands::Status
+        | Commands::Reload
         | Commands::Unload
         | Commands::Quit
         | Commands::Config { .. } => unreachable!(),
