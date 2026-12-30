@@ -13,6 +13,7 @@ use crate::benchmark::{
 };
 use crate::config::{AudioConfig, ChunkingMode, Config, EngineBackend, MoonshineVariant, ParakeetQuantization};
 use crate::daemon::DaemonStatus;
+use crate::gui::theme::ThemeMode;
 use crate::pipeline::TurnResult;
 use crate::recovery::find_orphaned_batches;
 
@@ -312,6 +313,9 @@ pub struct GuiState {
 
     pub warm_engine_loaded: bool,
     pub warm_engine_label: String,
+
+    pub theme_mode: ThemeMode,
+    pub ui_zoom: f32,
 }
 
 impl GuiState {
@@ -383,6 +387,8 @@ impl GuiState {
             toast: None,
             warm_engine_loaded: false,
             warm_engine_label,
+            theme_mode: ThemeMode::Light,
+            ui_zoom: 1.0,
         }
     }
 
@@ -877,7 +883,7 @@ impl GuiState {
             if model.backend == EngineBackend::Whisper && self.bench_include_whisper_variants {
                 for spec in build_default_variants(&cfg) {
                     push_unique(BenchmarkSpec {
-                        label: format!("{} — {}", model.label, spec.label),
+                        label: format!("{} - {}", model.label, spec.label),
                         ..spec
                     });
                 }

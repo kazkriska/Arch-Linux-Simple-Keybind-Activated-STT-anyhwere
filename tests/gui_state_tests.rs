@@ -8,6 +8,7 @@ use voice_input::benchmark::BenchmarkResult;
 use voice_input::config::{ChunkingMode, Config, EngineBackend, OutputConfig};
 use voice_input::gui::backend::GuiOutputBackend;
 use voice_input::gui::state::{GuiEvent, GuiState, MAX_RMS_HISTORY, QuickPreset, TurnPhase};
+use voice_input::gui::theme::{self, GuiPalette, ThemeMode};
 use voice_input::output::{CopyOutcome, InjectOutcome, OutputBackend};
 use voice_input::pipeline::TurnResult;
 
@@ -144,3 +145,27 @@ fn test_gui_output_backend_captures_safely_without_spawning_wtype() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+#[test]
+fn test_theme_defaults_light_palette_and_font_resolution() {
+    let state = GuiState::new(Config::default(), None);
+    assert_eq!(state.theme_mode, ThemeMode::Light);
+    assert!((state.ui_zoom - 1.0).abs() < f32::EPSILON);
+
+    let light = GuiPalette::light();
+    assert!(light.canvas_bg.r() > 200 && light.canvas_bg.g() > 200 && light.canvas_bg.b() > 200);
+    assert!(
+        light.text_primary.r() < 50 && light.text_primary.g() < 50 && light.text_primary.b() < 50
+    );
+
+    let font_path =
+        theme::find_system_font_file(theme::sans_font_queries(), theme::sans_font_fallbacks())
+            .expect("expected a readable system sans .ttf/.otf font");
+    assert!(font_path.is_file());
+    let ext = font_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    assert!(
+        ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"),
+        "unexpected font extension: {font_path:?}"
+    );
+}
+

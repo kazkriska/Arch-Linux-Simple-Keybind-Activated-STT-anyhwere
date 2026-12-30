@@ -6,32 +6,14 @@ use std::sync::mpsc::Sender;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Grid, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    Color32, CornerRadius, FontId, Grid, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 use crate::gui::state::{
     BenchmarkSortColumn, GuiCommand, GuiState, RightTab, TranscriptRenderMode, TurnPhase,
 };
-
-const CARD_BG: Color32 = Color32::from_rgb(36, 38, 52);
-const TRANSCRIPT_BG: Color32 = Color32::from_rgb(24, 25, 38);
-const CARD_STROKE: Color32 = Color32::from_rgb(62, 66, 89);
-const TEXT_FG: Color32 = Color32::from_rgb(224, 230, 245);
-const MUTED: Color32 = Color32::from_rgb(166, 173, 200);
-const DRAFT_COLOR: Color32 = Color32::from_rgb(148, 226, 213);
-const GREEN: Color32 = Color32::from_rgb(166, 227, 161);
-const AMBER: Color32 = Color32::from_rgb(249, 226, 175);
-const RED: Color32 = Color32::from_rgb(243, 139, 168);
-const SILENCE_GRAY: Color32 = Color32::from_rgb(88, 91, 112);
-
-fn card_frame() -> Frame {
-    Frame::new()
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(10))
-}
+use crate::gui::theme::{GuiPalette, paint_status_dot};
 
 /// Dispatch Record/Stop for the active draft config (shared with the floating Transcript Dialog).
 pub fn trigger_record_or_stop(state: &mut GuiState, cmd_tx: &Sender<GuiCommand>) {
@@ -66,8 +48,9 @@ pub fn trigger_record_or_stop(state: &mut GuiState, cmd_tx: &Sender<GuiCommand>)
     }
 }
 
-/// Render a smooth custom-painted RMS level meter with a vertical threshold marker.
-pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, height: f32) {
+/// Render a smooth custom-painted RMS level meter with a vertical threshold marker
+/// and high-contrast pill readout legible on both light and soft-dark palettes.
+pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, pal: &GuiPalette, height: f32) {
     let desired = Vec2::new(ui.available_width().max(120.0), height);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -82,11 +65,11 @@ pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, height: f32) {
         rect.left() + norm * rect.width()
     };
 
-    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(20, 22, 34));
+    painter.rect_filled(rect, CornerRadius::same(5), pal.rms_track_bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, CARD_STROKE),
+        CornerRadius::same(5),
+        Stroke::new(1.0, pal.border),
         StrokeKind::Inside,
     );
 
@@ -94,22 +77,25 @@ pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, height: f32) {
     let bar_right = map_x(state.rms_current);
     if bar_right > rect.left() + 1.0 {
         let fill = if state.rms_is_speech {
-            GREEN
+            pal.rms_speech_bar
         } else if state.rms_current >= thr {
-            AMBER
+            pal.rms_debounce_bar
         } else {
-            SILENCE_GRAY
+            pal.rms_silence_bar
         };
         let fill_rect = Rect::from_min_max(rect.min, Pos2::new(bar_right, rect.max.y));
-        painter.rect_filled(fill_rect, CornerRadius::same(4), fill);
+        painter.rect_filled(fill_rect, CornerRadius::same(5), fill);
     }
 
     // Peak hold tick.
     if state.rms_peak > 1.0 {
         let px = map_x(state.rms_peak);
         painter.line_segment(
-            [Pos2::new(px, rect.top() + 2.0), Pos2::new(px, rect.bottom() - 2.0)],
-            Stroke::new(2.0, Color32::WHITE),
+            [
+                Pos2::new(px, rect.top() + 2.0),
+                Pos2::new(px, rect.bottom() - 2.0),
+            ],
+            Stroke::new(2.0, pal.rms_peak_tick),
         );
     }
 
@@ -117,10 +103,10 @@ pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, height: f32) {
     let tx = map_x(thr);
     painter.line_segment(
         [Pos2::new(tx, rect.top()), Pos2::new(tx, rect.bottom())],
-        Stroke::new(2.0, RED),
+        Stroke::new(2.0, pal.red),
     );
 
-    // Overlay numeric readout.
+    // Centered numeric readout with a translucent pill backdrop for crisp legibility.
     let tag = if state.rms_is_speech {
         "SPEECH"
     } else if state.rms_current >= thr {
@@ -132,17 +118,24 @@ pub fn paint_rms_meter(ui: &mut Ui, state: &GuiState, height: f32) {
         "RMS: {:.0} | Peak: {:.0} | Thr: {:.0} ({tag})",
         state.rms_current, state.rms_peak, thr
     );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        FontId::monospace(11.0),
-        Color32::WHITE,
+    let galley = painter.layout_no_wrap(text, FontId::monospace(13.0), pal.text_primary);
+    let pill_pad = Vec2::new(10.0, 2.0);
+    let pill_rect = Rect::from_center_size(rect.center(), galley.size() + pill_pad * 2.0);
+    painter.rect_filled(pill_rect, CornerRadius::same(4), pal.rms_text_bg);
+    painter.galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        pal.text_primary,
     );
 }
 
 /// Build a `LayoutJob` rendering committed words cleanly followed by muted italic tentative draft tail.
-pub fn build_transcript_layout_job(committed: &str, draft: &str, font_size: f32) -> LayoutJob {
+pub fn build_transcript_layout_job(
+    committed: &str,
+    draft: &str,
+    font_size: f32,
+    pal: &GuiPalette,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     if !committed.is_empty() {
         job.append(
@@ -150,7 +143,7 @@ pub fn build_transcript_layout_job(committed: &str, draft: &str, font_size: f32)
             0.0,
             TextFormat {
                 font_id: FontId::proportional(font_size),
-                color: TEXT_FG,
+                color: pal.text_primary,
                 ..Default::default()
             },
         );
@@ -162,7 +155,7 @@ pub fn build_transcript_layout_job(committed: &str, draft: &str, font_size: f32)
             0.0,
             TextFormat {
                 font_id: FontId::proportional(font_size),
-                color: DRAFT_COLOR,
+                color: pal.draft_text,
                 italics: true,
                 ..Default::default()
             },
@@ -171,22 +164,27 @@ pub fn build_transcript_layout_job(committed: &str, draft: &str, font_size: f32)
     job
 }
 
-pub fn show_workbench(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCommand>) {
+pub fn show_workbench(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    cmd_tx: &Sender<GuiCommand>,
+    pal: &GuiPalette,
+) {
     ui.spacing_mut().item_spacing.y = 8.0;
 
     // 1. Pinned Live Turn & Mic Control Bar.
-    card_frame().show(ui, |ui| {
+    pal.card_frame().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (btn_text, btn_color, enabled) = match state.turn_phase {
-                TurnPhase::Idle => ("● Record Turn", Color32::from_rgb(200, 62, 86), state.validation_error.is_none()),
-                TurnPhase::LoadingModel => ("Loading…", Color32::from_rgb(108, 112, 134), false),
-                TurnPhase::Listening => ("■ Stop Turn", Color32::from_rgb(230, 126, 34), true),
-                TurnPhase::Draining => ("Finalizing…", Color32::from_rgb(108, 112, 134), false),
-                TurnPhase::MicCheck => ("■ Stop Mic Check", Color32::from_rgb(230, 126, 34), true),
+                TurnPhase::Idle => ("Record Turn", pal.record_btn, state.validation_error.is_none()),
+                TurnPhase::LoadingModel => ("Loading...", pal.disabled_btn, false),
+                TurnPhase::Listening => ("Stop Turn", pal.stop_btn, true),
+                TurnPhase::Draining => ("Finalizing...", pal.disabled_btn, false),
+                TurnPhase::MicCheck => ("Stop Mic Check", pal.stop_btn, true),
             };
             let btn = egui::Button::new(RichText::new(btn_text).strong().color(Color32::WHITE))
                 .fill(btn_color)
-                .min_size(Vec2::new(132.0, 28.0));
+                .min_size(Vec2::new(136.0, 32.0));
             if ui.add_enabled(enabled, btn).clicked() {
                 trigger_record_or_stop(state, cmd_tx);
             }
@@ -198,7 +196,13 @@ pub fn show_workbench(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiComm
             };
             let mic_enabled =
                 state.turn_phase == TurnPhase::Idle || state.turn_phase == TurnPhase::MicCheck;
-            if ui.add_enabled(mic_enabled, egui::Button::new(mic_label)).clicked() {
+            if ui
+                .add_enabled(
+                    mic_enabled,
+                    egui::Button::new(mic_label).min_size(Vec2::new(96.0, 32.0)),
+                )
+                .clicked()
+            {
                 if state.turn_phase == TurnPhase::MicCheck {
                     let _ = cmd_tx.send(GuiCommand::StopActive);
                 } else {
@@ -212,7 +216,7 @@ pub fn show_workbench(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiComm
             }
 
             ui.separator();
-            ui.label(RichText::new("Render:").color(MUTED));
+            ui.label(RichText::new("Render:").color(pal.text_muted));
             ui.selectable_value(
                 &mut state.render_mode,
                 TranscriptRenderMode::InGuiDirect,
@@ -226,35 +230,44 @@ pub fn show_workbench(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiComm
         });
 
         ui.add_space(4.0);
-        paint_rms_meter(ui, state, 22.0);
+        paint_rms_meter(ui, state, pal, 26.0);
         ui.add_space(2.0);
 
         ui.horizontal_wrapped(|ui| {
             let phase_color = match state.turn_phase {
-                TurnPhase::Idle => MUTED,
-                TurnPhase::LoadingModel | TurnPhase::Draining => AMBER,
-                TurnPhase::Listening => RED,
-                TurnPhase::MicCheck => GREEN,
+                TurnPhase::Idle => pal.text_muted,
+                TurnPhase::LoadingModel | TurnPhase::Draining => pal.amber,
+                TurnPhase::Listening => pal.red,
+                TurnPhase::MicCheck => pal.green,
             };
             let mins = state.elapsed_s / 60;
             let secs = state.elapsed_s % 60;
+            paint_status_dot(ui, phase_color, state.turn_phase.is_active());
             ui.label(
-                RichText::new(format!("● {}", state.turn_phase.label()))
+                RichText::new(state.turn_phase.label())
                     .strong()
                     .color(phase_color),
             );
-            ui.label(RichText::new(format!("• {mins:02}:{secs:02}")).monospace().color(MUTED));
+            ui.label(
+                RichText::new(format!("| {mins:02}:{secs:02}"))
+                    .monospace()
+                    .color(pal.text_muted),
+            );
             ui.label(
                 RichText::new(format!(
-                    "• {} / {:?}",
+                    "| {} / {:?}",
                     state.draft_config.engine.backend_label(),
                     state.draft_config.chunking.mode
                 ))
                 .small()
-                .color(MUTED),
+                .color(pal.text_muted),
             );
             if let Some(ms) = state.active_stream_pass_ms {
-                ui.label(RichText::new(format!("• pass {ms}ms")).small().color(DRAFT_COLOR));
+                ui.label(
+                    RichText::new(format!("| pass {ms}ms"))
+                        .small()
+                        .color(pal.draft_text),
+                );
             }
             if state.render_mode == TranscriptRenderMode::InGuiDirect {
                 ui.checkbox(&mut state.in_gui_copy_clipboard, "Copy to OS clipboard");
@@ -264,20 +277,24 @@ pub fn show_workbench(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiComm
 
     // 2. Workbench Sub-Tabs.
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut state.active_right_tab, RightTab::Transcript, "Live Transcript");
+        ui.selectable_value(
+            &mut state.active_right_tab,
+            RightTab::Transcript,
+            "Live Transcript",
+        );
         ui.selectable_value(&mut state.active_right_tab, RightTab::Benchmark, "Benchmark");
         ui.selectable_value(&mut state.active_right_tab, RightTab::Activity, "Activity");
     });
     ui.separator();
 
     match state.active_right_tab {
-        RightTab::Transcript => show_transcript_view(ui, state),
-        RightTab::Benchmark => show_benchmark_view(ui, state, cmd_tx),
-        RightTab::Activity => show_activity_view(ui, state),
+        RightTab::Transcript => show_transcript_view(ui, state, pal),
+        RightTab::Benchmark => show_benchmark_view(ui, state, cmd_tx, pal),
+        RightTab::Activity => show_activity_view(ui, state, pal),
     }
 }
 
-fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
+fn show_transcript_view(ui: &mut Ui, state: &mut GuiState, pal: &GuiPalette) {
     ui.horizontal_wrapped(|ui| {
         if ui.small_button("Copy").clicked() {
             ui.ctx().copy_text(state.active_display_text());
@@ -288,7 +305,10 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
         }
         let has_wav = state.last_turn_wav.as_ref().is_some_and(|p| p.is_file());
         if ui
-            .add_enabled(has_wav, egui::Button::new("Send Audio to Benchmark →").small())
+            .add_enabled(
+                has_wav,
+                egui::Button::new("Send Audio to Benchmark").small(),
+            )
             .clicked()
             && let Some(p) = state.last_turn_wav.clone()
         {
@@ -297,66 +317,76 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
             state.active_right_tab = RightTab::Benchmark;
         }
         ui.separator();
-        if ui.small_button("Open Dialog ↗").clicked() {
+        if ui.small_button("Open Dialog").clicked() {
             state.dialog_open = true;
         }
         ui.checkbox(&mut state.auto_open_dialog, "Auto-open dialog on turn");
     });
 
     // Main Transcript Box.
-    let available_h = (ui.available_height() - 180.0).max(160.0);
-    Frame::new()
-        .fill(TRANSCRIPT_BG)
-        .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("main_transcript_scroll")
-                .stick_to_bottom(true)
-                .min_scrolled_height(available_h)
-                .max_height(available_h)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if state.render_mode == TranscriptRenderMode::RealWtypeScratchpad {
-                        ui.label(
-                            RichText::new("Real wtype mode active — switch focus to the Transcript Dialog scratchpad to receive live keystrokes.")
-                                .small()
-                                .color(AMBER),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(RichText::new(&state.scratchpad_text).size(15.0)).selectable(true));
-                    } else if state.committed_text.is_empty() && state.draft_tail.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Press ● Record Turn (or Space) to test your unsaved draft config live.\nCommitted words render here; tentative LocalAgreement-2 drafts appear in teal italics.",
-                            )
-                            .color(MUTED),
-                        );
-                    } else {
-                        let job = build_transcript_layout_job(&state.committed_text, &state.draft_tail, 15.5);
-                        ui.add(egui::Label::new(job).selectable(true).wrap());
-                    }
-                });
-        });
+    let available_h = (ui.available_height() - 185.0).max(170.0);
+    pal.transcript_frame().show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("main_transcript_scroll")
+            .stick_to_bottom(true)
+            .min_scrolled_height(available_h)
+            .max_height(available_h)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if state.render_mode == TranscriptRenderMode::RealWtypeScratchpad {
+                    ui.label(
+                        RichText::new(
+                            "Real wtype mode active - switch focus to the Transcript Dialog scratchpad to receive live keystrokes.",
+                        )
+                        .small()
+                        .color(pal.amber),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&state.scratchpad_text)
+                                .size(17.5)
+                                .color(pal.text_primary),
+                        )
+                        .selectable(true),
+                    );
+                } else if state.committed_text.is_empty() && state.draft_tail.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Press Record Turn (or Space) to test your unsaved draft config live.\nCommitted words render here; tentative LocalAgreement-2 drafts appear in teal italics.",
+                        )
+                        .size(15.5)
+                        .color(pal.text_muted),
+                    );
+                } else {
+                    let job = build_transcript_layout_job(
+                        &state.committed_text,
+                        &state.draft_tail,
+                        17.5,
+                        pal,
+                    );
+                    ui.add(egui::Label::new(job).selectable(true).wrap());
+                }
+            });
+    });
 
     // Per-batch chips (useful in Batch / Adaptive / long multi-utterance turns).
     if !state.batch_items.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Batches:").small().color(MUTED));
+            ui.label(RichText::new("Batches:").small().color(pal.text_muted));
             for b in &state.batch_items {
                 let extra = match (b.transcribe_s, b.rtf) {
                     (Some(ts), Some(rtf)) => format!(" {ts:.2}s ({rtf:.2}x)"),
                     _ => String::new(),
                 };
                 let color = if b.status.starts_with("failed") {
-                    RED
+                    pal.red
                 } else if b.status.starts_with("skipped") {
-                    MUTED
+                    pal.text_muted
                 } else if b.status == "processed" {
-                    GREEN
+                    pal.green
                 } else {
-                    AMBER
+                    pal.amber
                 };
                 ui.label(
                     RichText::new(format!("[#{} {}{extra}]", b.batch_id, b.status))
@@ -369,14 +399,14 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
     }
 
     // Last turn telemetry strip.
-    card_frame().show(ui, |ui| {
+    pal.card_frame().show(ui, |ui| {
         if let Some(t) = &state.last_turn {
             let rtf = if t.duration_s > 0.0 {
                 t.transcribe_s / t.duration_s
             } else {
                 0.0
             };
-            let rtf_color = rtf_color(rtf);
+            let color = rtf_color(rtf, pal);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("Words: {}", t.word_count)).strong());
                 ui.separator();
@@ -384,7 +414,7 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
                 ui.separator();
                 ui.label(format!("STT: {:.2}s", t.transcribe_s));
                 ui.separator();
-                ui.label(RichText::new(format!("RTF: {rtf:.2}x")).strong().color(rtf_color));
+                ui.label(RichText::new(format!("RTF: {rtf:.2}x")).strong().color(color));
                 ui.separator();
                 ui.label(format!(
                     "Batches: {} ok / {} silent / {} fail",
@@ -392,7 +422,11 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
                 ));
             });
         } else {
-            ui.label(RichText::new("No completed turn yet in this session.").small().color(MUTED));
+            ui.label(
+                RichText::new("No completed turn yet in this session.")
+                    .small()
+                    .color(pal.text_muted),
+            );
         }
     });
 
@@ -410,12 +444,16 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "[{}] {} ({}) {:.2}x • {}w:",
-                                    entry.timestamp, entry.backend, entry.mode, entry.rtf, entry.word_count
+                                    "[{}] {} ({}) {:.2}x | {}w:",
+                                    entry.timestamp,
+                                    entry.backend,
+                                    entry.mode,
+                                    entry.rtf,
+                                    entry.word_count
                                 ))
                                 .monospace()
                                 .small()
-                                .color(MUTED),
+                                .color(pal.text_muted),
                             );
                             if ui.small_button("Copy").clicked() {
                                 copy_item = Some(entry.text.clone());
@@ -440,9 +478,14 @@ fn show_transcript_view(ui: &mut Ui, state: &mut GuiState) {
         });
 }
 
-fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCommand>) {
+fn show_benchmark_view(
+    ui: &mut Ui,
+    state: &mut GuiState,
+    cmd_tx: &Sender<GuiCommand>,
+    pal: &GuiPalette,
+) {
     // 1. Audio Clip Source Card.
-    card_frame().show(ui, |ui| {
+    pal.card_frame().show(ui, |ui| {
         ui.label(RichText::new("1. Benchmark Audio Clip").strong());
         ui.horizontal_wrapped(|ui| {
             ui.label("Duration:");
@@ -451,7 +494,7 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
             }
             let recording_clip = state.benchmark_recording_progress.is_some();
             if recording_clip {
-                if ui.button("■ Stop Clip").clicked() {
+                if ui.button("Stop Clip").clicked() {
                     let _ = cmd_tx.send(GuiCommand::StopActive);
                 }
             } else if ui
@@ -471,7 +514,7 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
                 });
             }
 
-            if ui.button("Load WAV…").clicked()
+            if ui.button("Load WAV...").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("WAV Audio", &["wav"])
                     .pick_file()
@@ -493,24 +536,29 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
 
         if let Some((elapsed, target)) = state.benchmark_recording_progress {
             let frac = (elapsed / target.max(0.1)).clamp(0.0, 1.0) as f32;
-            ui.add(egui::ProgressBar::new(frac).text(format!("Recording {elapsed:.1}s / {target:.0}s")));
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .text(format!("Recording {elapsed:.1}s / {target:.0}s")),
+            );
         } else if let Some((path, dur)) = &state.benchmark_wav {
             ui.label(
                 RichText::new(format!("Loaded: {} ({dur:.2}s)", path.display()))
                     .small()
-                    .color(GREEN),
+                    .color(pal.green),
             );
         } else {
             ui.label(
-                RichText::new("No clip loaded yet — record a short clip, load a 16kHz mono WAV, or reuse your last live turn.")
-                    .small()
-                    .color(MUTED),
+                RichText::new(
+                    "No clip loaded yet - record a short clip, load a 16kHz mono WAV, or reuse your last live turn.",
+                )
+                .small()
+                .color(pal.text_muted),
             );
         }
     });
 
     // 2. Matrix Selection Card.
-    card_frame().show(ui, |ui| {
+    pal.card_frame().show(ui, |ui| {
         ui.label(RichText::new("2. Compare Engines & Configs").strong());
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut state.bench_include_draft, "Current Draft");
@@ -529,7 +577,7 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
             .collect();
         if !installed.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Installed models:").small().color(MUTED));
+                ui.label(RichText::new("Installed models:").small().color(pal.text_muted));
                 for (path, label) in installed {
                     let mut checked = state.bench_selected_models.contains(&path);
                     if ui.checkbox(&mut checked, label).changed() {
@@ -581,7 +629,7 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
             }
 
             if !state.benchmark_status.is_empty() {
-                ui.label(RichText::new(&state.benchmark_status).small().color(AMBER));
+                ui.label(RichText::new(&state.benchmark_status).small().color(pal.amber));
             }
         });
     });
@@ -599,21 +647,31 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
             BenchmarkSortColumn::Rtf => ra.rtf.total_cmp(&rb.rtf),
             BenchmarkSortColumn::Words => ra.word_count.cmp(&rb.word_count),
         };
-        if state.benchmark_sort_asc { ord } else { ord.reverse() }
+        if state.benchmark_sort_asc {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
 
-    card_frame().show(ui, |ui| {
+    pal.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("3. Results").strong());
             if ui
-                .add_enabled(!state.benchmark_rows.is_empty(), egui::Button::new("Copy Markdown").small())
+                .add_enabled(
+                    !state.benchmark_rows.is_empty(),
+                    egui::Button::new("Copy Markdown").small(),
+                )
                 .clicked()
             {
                 ui.ctx().copy_text(state.benchmark_markdown_table());
                 state.set_toast("Copied benchmark Markdown table", false);
             }
             if ui
-                .add_enabled(!state.benchmark_rows.is_empty(), egui::Button::new("Clear").small())
+                .add_enabled(
+                    !state.benchmark_rows.is_empty(),
+                    egui::Button::new("Clear").small(),
+                )
                 .clicked()
             {
                 state.benchmark_rows.clear();
@@ -623,16 +681,20 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
         });
 
         if state.benchmark_rows.is_empty() {
-            ui.label(RichText::new("No benchmark results yet.").small().color(MUTED));
+            ui.label(
+                RichText::new("No benchmark results yet.")
+                    .small()
+                    .color(pal.text_muted),
+            );
         } else {
             ScrollArea::both()
                 .id_salt("bench_table_scroll")
-                .max_height(210.0)
+                .max_height(220.0)
                 .show(ui, |ui| {
                     Grid::new("bench_grid")
                         .striped(true)
                         .min_col_width(48.0)
-                        .spacing([12.0, 4.0])
+                        .spacing([12.0, 5.0])
                         .show(ui, |ui| {
                             sort_header(ui, state, BenchmarkSortColumn::Order, "#");
                             sort_header(ui, state, BenchmarkSortColumn::Label, "Label");
@@ -654,14 +716,18 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
                                 if ui.selectable_label(selected, &row.label).clicked() {
                                     state.benchmark_selected_row = Some(*idx);
                                 }
-                                ui.label(RichText::new(&row.params_summary).small().color(MUTED));
+                                ui.label(
+                                    RichText::new(&row.params_summary)
+                                        .small()
+                                        .color(pal.text_muted),
+                                );
                                 ui.monospace(format!("{}", row.load_ms));
                                 ui.monospace(format!("{:.2}", row.stt_s));
                                 ui.label(
                                     RichText::new(format!("{:.2}x", row.rtf))
                                         .monospace()
                                         .strong()
-                                        .color(rtf_color(row.rtf)),
+                                        .color(rtf_color(row.rtf, pal)),
                                 );
                                 ui.monospace(format!("{}", row.word_count));
                                 let rss = row
@@ -684,7 +750,7 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
     if let Some(sel_idx) = state.benchmark_selected_row
         && let Some(row) = state.benchmark_rows.get(sel_idx).cloned()
     {
-        card_frame().show(ui, |ui| {
+        pal.card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Transcript: {}", row.label)).strong());
                 if ui.small_button("Copy").clicked() {
@@ -698,12 +764,16 @@ fn show_benchmark_view(ui: &mut Ui, state: &mut GuiState, cmd_tx: &Sender<GuiCom
                     state.dialog_open = true;
                 }
             });
-            ui.add(egui::Label::new(RichText::new(&row.text).size(14.0)).selectable(true).wrap());
+            ui.add(
+                egui::Label::new(RichText::new(&row.text).size(15.5))
+                    .selectable(true)
+                    .wrap(),
+            );
         });
     }
 }
 
-fn show_activity_view(ui: &mut Ui, state: &mut GuiState) {
+fn show_activity_view(ui: &mut Ui, state: &mut GuiState, pal: &GuiPalette) {
     ui.horizontal(|ui| {
         if ui.small_button("Copy Log").clicked() {
             let text = state
@@ -719,35 +789,27 @@ fn show_activity_view(ui: &mut Ui, state: &mut GuiState) {
             state.activity_log.clear();
         }
     });
-    Frame::new()
-        .fill(TRANSCRIPT_BG)
-        .stroke(Stroke::new(1.0, CARD_STROKE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("activity_log_scroll")
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    for line in &state.activity_log {
-                        ui.monospace(RichText::new(line).small().color(TEXT_FG));
-                    }
-                });
-        });
+    pal.transcript_frame().show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("activity_log_scroll")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for line in &state.activity_log {
+                    ui.monospace(RichText::new(line).small().color(pal.text_primary));
+                }
+            });
+    });
 }
 
 fn sort_header(ui: &mut Ui, state: &mut GuiState, col: BenchmarkSortColumn, label: &str) {
     let arrow = if state.benchmark_sort_col == col {
-        if state.benchmark_sort_asc { " ▲" } else { " ▼" }
+        if state.benchmark_sort_asc { " ^" } else { " v" }
     } else {
         ""
     };
-    if ui
-        .small_button(format!("{label}{arrow}"))
-        .clicked()
-    {
+    if ui.small_button(format!("{label}{arrow}")).clicked() {
         if state.benchmark_sort_col == col {
             state.benchmark_sort_asc = !state.benchmark_sort_asc;
         } else {
@@ -757,12 +819,12 @@ fn sort_header(ui: &mut Ui, state: &mut GuiState, col: BenchmarkSortColumn, labe
     }
 }
 
-fn rtf_color(rtf: f64) -> Color32 {
+fn rtf_color(rtf: f64, pal: &GuiPalette) -> Color32 {
     if rtf < 0.25 {
-        GREEN
+        pal.green
     } else if rtf < 0.80 {
-        AMBER
+        pal.amber
     } else {
-        RED
+        pal.red
     }
 }

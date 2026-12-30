@@ -3,22 +3,17 @@
 
 use std::sync::mpsc::Sender;
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Vec2};
+use egui::{Color32, RichText, ScrollArea, TextEdit, Vec2};
 
 use crate::gui::state::{GuiCommand, GuiState, TranscriptRenderMode, TurnPhase};
+use crate::gui::theme::{GuiPalette, paint_status_dot};
 use crate::gui::workbench::{build_transcript_layout_job, paint_rms_meter, trigger_record_or_stop};
-
-const TRANSCRIPT_BG: Color32 = Color32::from_rgb(20, 21, 32);
-const BORDER: Color32 = Color32::from_rgb(76, 80, 108);
-const MUTED: Color32 = Color32::from_rgb(166, 173, 200);
-const GREEN: Color32 = Color32::from_rgb(166, 227, 161);
-const AMBER: Color32 = Color32::from_rgb(249, 226, 175);
-const RED: Color32 = Color32::from_rgb(243, 139, 168);
 
 pub fn show_transcript_dialog(
     ctx: &egui::Context,
     state: &mut GuiState,
     cmd_tx: &Sender<GuiCommand>,
+    pal: &GuiPalette,
 ) {
     if !state.dialog_open {
         return;
@@ -31,34 +26,39 @@ pub fn show_transcript_dialog(
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([640.0, 400.0])
-        .min_size([380.0, 240.0])
+        .default_size([680.0, 440.0])
+        .min_size([400.0, 260.0])
         .show(ctx, |ui| {
             // Header strip: phase badge, mode pill, elapsed clock, mini RMS meter.
             ui.horizontal_wrapped(|ui| {
                 let phase_color = match state.turn_phase {
-                    TurnPhase::Idle => MUTED,
-                    TurnPhase::LoadingModel | TurnPhase::Draining => AMBER,
-                    TurnPhase::Listening => RED,
-                    TurnPhase::MicCheck => GREEN,
+                    TurnPhase::Idle => pal.text_muted,
+                    TurnPhase::LoadingModel | TurnPhase::Draining => pal.amber,
+                    TurnPhase::Listening => pal.red,
+                    TurnPhase::MicCheck => pal.green,
                 };
+                paint_status_dot(ui, phase_color, state.turn_phase.is_active());
                 ui.label(
-                    RichText::new(format!("● {}", state.turn_phase.label()))
+                    RichText::new(state.turn_phase.label())
                         .strong()
                         .color(phase_color),
                 );
                 let mins = state.elapsed_s / 60;
                 let secs = state.elapsed_s % 60;
-                ui.label(RichText::new(format!("{mins:02}:{secs:02}")).monospace().color(MUTED));
+                ui.label(
+                    RichText::new(format!("{mins:02}:{secs:02}"))
+                        .monospace()
+                        .color(pal.text_muted),
+                );
                 ui.separator();
                 ui.label(
                     RichText::new(format!(
-                        "{} • {:?}",
+                        "{} | {:?}",
                         state.draft_config.engine.backend_label(),
                         state.draft_config.chunking.mode
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(pal.text_muted),
                 );
                 ui.separator();
                 ui.selectable_value(
@@ -73,59 +73,54 @@ pub fn show_transcript_dialog(
                 );
             });
 
-            paint_rms_meter(ui, state, 16.0);
+            paint_rms_meter(ui, state, pal, 20.0);
             ui.add_space(6.0);
 
             // Rendered text canvas.
-            let body_h = (ui.available_height() - 48.0).max(120.0);
+            let body_h = (ui.available_height() - 52.0).max(140.0);
             match state.render_mode {
                 TranscriptRenderMode::InGuiDirect => {
-                    Frame::new()
-                        .fill(TRANSCRIPT_BG)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            ScrollArea::vertical()
-                                .id_salt("dialog_transcript_scroll")
-                                .stick_to_bottom(true)
-                                .min_scrolled_height(body_h)
-                                .max_height(body_h)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    if state.committed_text.is_empty() && state.draft_tail.is_empty()
-                                    {
-                                        ui.label(
-                                            RichText::new(
-                                                "Ready — press ● Record Turn below to stream text directly into this dialog.",
-                                            )
-                                            .size(15.0)
-                                            .color(MUTED),
-                                        );
-                                    } else {
-                                        let job = build_transcript_layout_job(
-                                            &state.committed_text,
-                                            &state.draft_tail,
-                                            17.0,
-                                        );
-                                        ui.add(egui::Label::new(job).selectable(true).wrap());
-                                    }
-                                });
-                        });
+                    pal.transcript_frame().show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("dialog_transcript_scroll")
+                            .stick_to_bottom(true)
+                            .min_scrolled_height(body_h)
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if state.committed_text.is_empty() && state.draft_tail.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Ready - press Record below to stream text directly into this dialog.",
+                                        )
+                                        .size(16.0)
+                                        .color(pal.text_muted),
+                                    );
+                                } else {
+                                    let job = build_transcript_layout_job(
+                                        &state.committed_text,
+                                        &state.draft_tail,
+                                        19.0,
+                                        pal,
+                                    );
+                                    ui.add(egui::Label::new(job).selectable(true).wrap());
+                                }
+                            });
+                    });
                 }
                 TranscriptRenderMode::RealWtypeScratchpad => {
                     ui.label(
                         RichText::new(
-                            "Real wtype test active — keep cursor focused in the box below while speaking.",
+                            "Real wtype test active - keep cursor focused in the box below while speaking.",
                         )
                         .small()
-                        .color(AMBER),
+                        .color(pal.amber),
                     );
                     let resp = ui.add_sized(
-                        Vec2::new(ui.available_width(), (body_h - 18.0).max(100.0)),
+                        Vec2::new(ui.available_width(), (body_h - 20.0).max(110.0)),
                         TextEdit::multiline(&mut state.scratchpad_text)
                             .font(egui::TextStyle::Body)
-                            .hint_text("wtype / ydotool / dotool will type live right here…"),
+                            .hint_text("wtype / ydotool / dotool will type live right here..."),
                     );
                     if state.focus_scratchpad_next_frame {
                         resp.request_focus();
@@ -139,16 +134,17 @@ pub fn show_transcript_dialog(
             // Footer controls.
             ui.horizontal(|ui| {
                 let (label, color, enabled) = match state.turn_phase {
-                    TurnPhase::Idle => ("● Record", Color32::from_rgb(200, 62, 86), state.validation_error.is_none()),
-                    TurnPhase::Listening | TurnPhase::MicCheck => ("■ Stop", Color32::from_rgb(230, 126, 34), true),
-                    TurnPhase::LoadingModel => ("Loading…", Color32::from_rgb(108, 112, 134), false),
-                    TurnPhase::Draining => ("Finalizing…", Color32::from_rgb(108, 112, 134), false),
+                    TurnPhase::Idle => ("Record", pal.record_btn, state.validation_error.is_none()),
+                    TurnPhase::Listening | TurnPhase::MicCheck => ("Stop", pal.stop_btn, true),
+                    TurnPhase::LoadingModel => ("Loading...", pal.disabled_btn, false),
+                    TurnPhase::Draining => ("Finalizing...", pal.disabled_btn, false),
                 };
                 if ui
                     .add_enabled(
                         enabled,
                         egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-                            .fill(color),
+                            .fill(color)
+                            .min_size(Vec2::new(84.0, 30.0)),
                     )
                     .clicked()
                 {
@@ -178,12 +174,16 @@ pub fn show_transcript_dialog(
                             0.0
                         };
                         ui.label(
-                            RichText::new(format!("{word_count} words • last RTF {rtf:.2}x"))
+                            RichText::new(format!("{word_count} words | last RTF {rtf:.2}x"))
                                 .small()
-                                .color(MUTED),
+                                .color(pal.text_muted),
                         );
                     } else {
-                        ui.label(RichText::new(format!("{word_count} words")).small().color(MUTED));
+                        ui.label(
+                            RichText::new(format!("{word_count} words"))
+                                .small()
+                                .color(pal.text_muted),
+                        );
                     }
                 });
             });
